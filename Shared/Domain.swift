@@ -377,6 +377,14 @@ nonisolated struct Todo: Codable, Equatable, Identifiable {
     var done = false
 }
 
+/// 本次请求的待提交风格优先于已落盘风格；失败时它仍在 pending 里，重试仍用同一模板。
+nonisolated enum NoteStyleResolver {
+    static func resolve(existing: String?, pending: String?, isMaterial: Bool,
+                        defaultMaterial: String, defaultPersonal: String) -> String {
+        pending ?? existing ?? (isMaterial ? defaultMaterial : defaultPersonal)
+    }
+}
+
 nonisolated enum TodoMerge {
     /// 直接保留旧待办对象（含 UUID 与各自的勾选状态）；同名一勾一未勾也不会互相覆盖。
     static func keepingLegacy(_ existing: [Todo], appending new: [String]) -> [Todo] {

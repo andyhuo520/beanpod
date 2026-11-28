@@ -128,57 +128,31 @@ struct DashboardView: View {
 
     private var recentAndTodos: some View {
         HStack(alignment: .top, spacing: 36) {
-            if store.settings.todoExtractMode == .off {
-                // 复盘始终是左上角主位；历史遗留待办挪到下方紧凑可折叠区。
-                VStack(alignment: .leading, spacing: 10) {
-                    todayLifeCard
-                    if !store.openTodos.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Button { showLegacyTodos.toggle() } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: showLegacyTodos ? "chevron.down" : "chevron.right").font(.caption)
-                                    Text("遗留待办（\(store.openTodos.count)）").font(.callout.weight(.medium))
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
+            // 复盘入口始终在左上角主位；待办（含开启抽取时的）统一放在下方可折叠区。
+            VStack(alignment: .leading, spacing: 10) {
+                todayLifeCard
+                if !store.openTodos.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button { showLegacyTodos.toggle() } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: showLegacyTodos ? "chevron.down" : "chevron.right").font(.caption)
+                                Text(store.settings.todoExtractMode == .off
+                                     ? "遗留待办（\(store.openTodos.count)）"
+                                     : "接下来要做的（\(store.openTodos.count)）")
+                                    .font(.callout.weight(.medium))
+                                Spacer()
                             }
-                            .buttonStyle(.plain)
-                            if showLegacyTodos { legacyTodos }
+                            .contentShape(Rectangle())
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.card))
+                        .buttonStyle(.plain)
+                        if showLegacyTodos { legacyTodos }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.card))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("接下来要做的").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.bottom, 8)
-                    let todos = store.openTodos
-                    if todos.isEmpty {
-                        Text("都做完了。").foregroundStyle(.secondary).padding(.vertical, 10)
-                    }
-                    ForEach(Array(todos.prefix(5).enumerated()), id: \.element.todo.id) { n, item in
-                        if n > 0 { Divider() }
-                        HStack(alignment: .top, spacing: 12) {
-                            Button { store.toggleTodo(item.recording.id, item.todo.id) } label: {
-                                Circle().strokeBorder(.tertiary, lineWidth: 1.5).frame(width: 20, height: 20).contentShape(Circle())
-                            }
-                            .buttonStyle(.plain).help("做完了，勾掉").accessibilityLabel("勾掉：\(item.todo.text)")
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.todo.text).font(.body.weight(.medium)).lineLimit(2)
-                                Button("来自「\(item.recording.displayTitle)」") { nav.open(item.recording.id) }
-                                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                        }
-                        .padding(.vertical, 9)
-                    }
-                    if todos.count > 5 {
-                        Text("还有 \(todos.count - 5) 件，在录音页的「有待办」里。").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 10) {
                 Text("最近的录音").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.bottom, 2)

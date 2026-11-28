@@ -147,7 +147,8 @@ nonisolated enum Analyzer {
         } else if transcript.count <= 9000 {
             return transcript
         } else {
-            lines = [transcript]
+            // 没有分段时间戳的长稿：沿用有界分块，不把整篇一次性塞进提示词。
+            lines = split(transcript, size: 6_000)
         }
         let stamped = lines.joined(separator: "\n")
         if stamped.count <= 9000 { return stamped }

@@ -214,15 +214,18 @@ extension BeanStore {
     private func index(_ id: UInt32) -> Int? { recordings.firstIndex { $0.id == id } }
 
     /// 双轨笔记风格：外部素材与个人录音分开，用户为单条选的风格优先于全局默认。
-    private func noteParams(for rec: Recording) -> (isMaterial: Bool, personal: AppSettings.PersonalNoteStyle,
-                                                    material: AppSettings.MaterialNoteStyle,
-                                                    todoMode: AppSettings.TodoExtractMode, custom: String?) {
+    private func noteParams(for rec: Recording, pending: String? = nil) -> (isMaterial: Bool, personal: AppSettings.PersonalNoteStyle,
+                                                                            material: AppSettings.MaterialNoteStyle,
+                                                                            todoMode: AppSettings.TodoExtractMode, custom: String?) {
+        let resolved = NoteStyleResolver.resolve(existing: rec.noteStyle, pending: pending, isMaterial: rec.isMaterial,
+                                                 defaultMaterial: settings.materialNoteStyle.rawValue,
+                                                 defaultPersonal: settings.personalNoteStyle.rawValue)
         if rec.isMaterial {
-            let style = AppSettings.MaterialNoteStyle(rawValue: rec.noteStyle ?? "") ?? settings.materialNoteStyle
+            let style = AppSettings.MaterialNoteStyle(rawValue: resolved) ?? settings.materialNoteStyle
             return (true, settings.personalNoteStyle, style, settings.todoExtractMode,
                     style == .custom ? settings.customMaterialPrompt : nil)
         }
-        let style = AppSettings.PersonalNoteStyle(rawValue: rec.noteStyle ?? "") ?? settings.personalNoteStyle
+        let style = AppSettings.PersonalNoteStyle(rawValue: resolved) ?? settings.personalNoteStyle
         return (false, style, settings.materialNoteStyle, settings.todoExtractMode,
                 style == .custom ? settings.customPersonalPrompt : nil)
     }
@@ -372,8 +375,8 @@ extension BeanStore {
         let recSegments = recordings[i].segments   // 带真实起止时间，整理时保留 [MM:SS] 定位依据
         // 录音时标过重点的句子，单独告诉分析模型：这些是说话人自己认为要紧的
         let flagged = Self.markedSentences(recordings[i])
-        let transcript = flagged.isEmpty ? spoken
-            : spoken + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n" + flagged.map { "- " + $0 }.joined(separator: "\n")
+        // 正文仍用原话逐句（带时间戳）；重点句作为独立补充块加在整理材料末尾，不混进文字稿。
+        let transcript = spoken
         guard transcript.count >= 8 else {
             recordings[i].summary = String(localized: "这条录音里没有识别到说话内容。")
             recordings[i].scene = recordings[i].scene ?? .other
@@ -392,17 +395,21 @@ extension BeanStore {
             await SpeakerEngine.shared.reset()
             #endif
             let profession = settings.profession, duration = rec.duration
-            let params = noteParams(for: rec)
+            // 本次请求的待提交风格优先；失败后 pending 保留，重试仍用同一模板。
+            let params = noteParams(for: rec, pending: pendingNoteStyles[id])
             do {
-                let material = try await Analyzer.prepareAnalysisMaterial(transcript: transcript,
-                                                                          segments: recSegments,
-                                                                          cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
+                let prepared = try await Analyzer.prepareAnalysisMaterial(transcript: transcript,
+                                                                           segments: recSegments,
+                                                                           cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
                     try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
                         let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config,
                                                                     isMaterial: params.isMaterial, todoMode: params.todoMode)
                         return (res.content, res.usage)
                     }
                 }
+                let material = flagged.isEmpty ? prepared : prepared
+                    + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n"
+                    + flagged.map { "- " + $0 }.joined(separator: "\n")
                 result = try await withLLM(task: .analyzeFinal, tier: .primary, recordingID: id) { config in
                     let res = try await Analyzer.synthesizeDetailed(
                         material: material,

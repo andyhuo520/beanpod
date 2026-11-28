@@ -56,6 +56,17 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertNil(NoteTimestamp.first("没有时间戳的原话"))
     }
 
+    func testPendingStyleWinsOnFirstAttemptAndRetry() {
+        let first = NoteStyleResolver.resolve(existing: "digitalLife", pending: "journal",
+                                              isMaterial: false, defaultMaterial: "deepStudy", defaultPersonal: "digitalLife")
+        let retry = NoteStyleResolver.resolve(existing: "digitalLife", pending: "journal",
+                                              isMaterial: false, defaultMaterial: "deepStudy", defaultPersonal: "digitalLife")
+        XCTAssertEqual(first, "journal")
+        XCTAssertEqual(retry, "journal")
+        XCTAssertEqual(NoteStyleResolver.resolve(existing: nil, pending: nil, isMaterial: true,
+                                                 defaultMaterial: "deepStudy", defaultPersonal: "digitalLife"), "deepStudy")
+    }
+
     func testTodoMergeKeepsLegacyObjectsAndDuplicateNames() {
         let a = Todo(text: "同一件事", done: true)
         let b = Todo(text: "同一件事", done: false)
@@ -72,6 +83,12 @@ final class DigitalNotesTests: XCTestCase {
         let segments = [Segment(start: 5, text: "第一句"), Segment(start: 65, text: "第二句")]
         let material = try await Analyzer.prepareAnalysisMaterial(transcript: "第一句\n第二句", segments: segments) { _, chunk in chunk }
         XCTAssertEqual(material, "[00:05] 第一句\n[01:05] 第二句")
+
+        // 无分段的超长稿也必须走有界分块，不能整篇塞进一次提示词。
+        let longText = String(repeating: "这是一段没有逐句时间戳的长稿，需要被有界切块后送模型。", count: 1_200)
+        let plain = try await Analyzer.prepareAnalysisMaterial(transcript: longText, segments: nil) { _, chunk in chunk }
+        XCTAssertGreaterThanOrEqual(plain.components(separatedBy: "【第 ").count - 1, 2)
+        XCTAssertTrue(plain.contains("第 1 段"))
 
         // 长文按整行分块，每块仍带时间戳，不把定位依据丢在分块里。
         let many = (0..<400).map { Segment(start: Double($0) * 3, text: "这是第\($0)句，包含足够长的文字用来触发分块逻辑。") }
