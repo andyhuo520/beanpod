@@ -281,7 +281,8 @@ actor SpeakerEngine {
         var start: AVAudioFramePosition = 0
         var index = 0
         let totalWindows = max(1, Int((file.length + Int64(stepFrames) - 1) / Int64(stepFrames)))
-        func reportWindow() { onProgress?(min(1, Double(index + 1) / Double(totalWindows))) }
+        // index 在循环里已经先 +1，这里直接用已完成窗数，不再二次加一。
+        func reportWindow() { onProgress?(WindowProgress.fraction(completed: index, total: totalWindows)) }
         while start < file.length {
             let count = AVAudioFrameCount(min(Int64(windowFrames), file.length - start))
             file.framePosition = start

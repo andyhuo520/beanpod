@@ -37,19 +37,19 @@ extension BeanStore {
     /// stages 变了：记下每一步开始的时间；一步做完时用实际耗时更新速度。
     func trackStages(from old: [UInt32: Stage]) {
         let now = Date.now
-        for (id, new) in stages where old[id]?.kind != new.kind {
-            if let prev = old[id], let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
+        for (id, new) in stages {
+            let prev = old[id]
+            // 首次设阶段、kind 改变、或同一阶段百分比真正前进才重置两项计时。
+            guard StageTiming.shouldResetClock(oldKind: prev?.kind, oldProgress: prev?.progressValue,
+                                               newKind: new.kind, newProgress: new.progressValue) else { continue }
+            if let prev, let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
             stageSince[id] = now
-        }
-        // 百分比前移（含从等待态变成有数值）重新计时；终稿停在 85% 也能按最后前移时刻判超时。
-        for (id, new) in stages where old[id]?.progressValue != new.progressValue {
             stageProgressAt[id] = now
         }
-        for id in stages.keys where stageProgressAt[id] == nil { stageProgressAt[id] = stageSince[id] ?? now }
-        for id in Array(stageProgressAt.keys) where stages[id] == nil { stageProgressAt[id] = nil }
         for (id, prev) in old where stages[id] == nil {
             if let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
             stageSince[id] = nil
+            stageProgressAt[id] = nil
         }
         if stages.isEmpty { batchSince = nil } else if batchSince == nil { batchSince = now }
     }

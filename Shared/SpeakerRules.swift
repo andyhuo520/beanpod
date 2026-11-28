@@ -118,6 +118,26 @@ nonisolated enum PersonInteractionRules {
     }
 }
 
+// MARK: - 分窗与阶段计时的公共计算入口
+
+nonisolated enum WindowProgress {
+    /// 两个循环分支都在 `index += 1` 之后调用这里，completed 已经是已完成窗数。
+    static func fraction(completed: Int, total: Int) -> Double {
+        guard total > 0 else { return 1 }
+        return min(1, max(0, Double(completed) / Double(total)))
+    }
+}
+
+nonisolated enum StageTiming {
+    /// 首次设阶段、或阶段 kind 改变时必须重置计时，即使前后百分比都是 nil。
+    /// 同一阶段内只有百分比真正前进才刷新；相同值/倒退值不延后等待提示。
+    static func shouldResetClock(oldKind: Int?, oldProgress: Double?, newKind: Int, newProgress: Double?) -> Bool {
+        guard let oldKind, oldKind == newKind else { return true }
+        guard let oldProgress, let newProgress else { return false }
+        return newProgress > oldProgress
+    }
+}
+
 // MARK: - 无分析模型时的场景兜底
 
 nonisolated enum FallbackSceneRule {

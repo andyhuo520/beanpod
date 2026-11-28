@@ -70,6 +70,51 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertEqual(sequence, [1.0 / 3.0, 2.0 / 3.0, 1])
     }
 
+    func testTwoWindowCallbacksUseCompletedCountFromBothBranches() {
+        // SpeakerEngine 两个循环分支都在 index += 1 后调用 WindowProgress.fraction。
+        XCTAssertEqual(WindowProgress.fraction(completed: 1, total: 2), 0.5)   // 首窗（含语音或 VAD 跳过）
+        XCTAssertEqual(WindowProgress.fraction(completed: 2, total: 2), 1)      // 末窗
+    }
+
+    func testStageClockFourStates() {
+        let id: UInt32 = 1
+        var since: [UInt32: Date] = [:]
+        var progressAt: [UInt32: Date] = [:]
+        let now = Date(timeIntervalSince1970: 2_000)
+        func apply(oldKind: Int?, oldProgress: Double?, newKind: Int, newProgress: Double?, at date: Date) {
+            if StageTiming.shouldResetClock(oldKind: oldKind, oldProgress: oldProgress,
+                                            newKind: newKind, newProgress: newProgress) {
+                since[id] = date; progressAt[id] = date
+            }
+        }
+        // a. 排队 130 秒后切到 .analyzing(nil)：kind 改变必须重置计时，等待提示立即为 false。
+        let queuedAt = now.addingTimeInterval(-130)
+        since[id] = queuedAt; progressAt[id] = queuedAt
+        apply(oldKind: 0, oldProgress: nil, newKind: 3, newProgress: nil, at: now)
+        XCTAssertEqual(since[id], now)
+        XCTAssertEqual(progressAt[id], now)
+        XCTAssertFalse(WaitGate.tooLong(progressAge: now.timeIntervalSince(progressAt[id]!), baseline: 60))
+
+        // b. 终稿停在 85%，最后进度距今 121 秒，历史基线 60 秒 -> 超时。
+        let old85 = now.addingTimeInterval(-121)
+        progressAt[id] = old85
+        XCTAssertTrue(WaitGate.tooLong(progressAge: now.timeIntervalSince(progressAt[id]!), baseline: 60))
+
+        // c. 重复写 0.85 不刷新；推进到 0.90 才重新计时。
+        apply(oldKind: 3, oldProgress: 0.85, newKind: 3, newProgress: 0.85, at: now)
+        XCTAssertEqual(progressAt[id], old85)
+        XCTAssertTrue(WaitGate.tooLong(progressAge: now.timeIntervalSince(progressAt[id]!), baseline: 60))
+        apply(oldKind: 3, oldProgress: 0.85, newKind: 3, newProgress: 0.90, at: now)
+        XCTAssertEqual(progressAt[id], now)
+        XCTAssertFalse(WaitGate.tooLong(progressAge: now.timeIntervalSince(progressAt[id]!), baseline: 60))
+
+        // d. 任务退出清理两项；同录音重试从新时间开始。
+        since[id] = nil; progressAt[id] = nil
+        XCTAssertNil(since[id]); XCTAssertNil(progressAt[id])
+        apply(oldKind: nil, oldProgress: nil, newKind: 3, newProgress: nil, at: now.addingTimeInterval(5))
+        XCTAssertEqual(since[id], now.addingTimeInterval(5))
+    }
+
     func testWaitGateThresholdAndProgressReset() {
         XCTAssertFalse(WaitGate.tooLong(progressAge: 89, baseline: 40))   // 上限 90 秒
         XCTAssertTrue(WaitGate.tooLong(progressAge: 91, baseline: 40))
