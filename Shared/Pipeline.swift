@@ -323,10 +323,13 @@ extension BeanStore {
                     engine = QwenASR.displayName
                     #endif
                 case .apple:
+                    // 系统识别不报逐段进度：显示等待态，不虚标 0%。
+                    stages[id] = .transcribing(nil)
                     let text = try await Transcriber.transcribe(wavURL(id), language: settings.language)
                     segments = text.isEmpty ? [] : [Segment(start: 0, text: text)]
                     engine = "系统语音识别"
                 case .appleDegraded(let reason):
+                    stages[id] = .transcribing(nil)
                     let text = try await Transcriber.transcribe(wavURL(id), language: settings.language)
                     segments = text.isEmpty ? [] : [Segment(start: 0, text: text)]
                     engine = "系统语音识别（降级）"
@@ -386,7 +389,8 @@ extension BeanStore {
             saveLibrary()
             return
         }
-        stages[id] = .analyzing(0.10)
+        // 短文整理没有分块进度，先显示等待态；长文分块回调会把百分比填进来。
+        stages[id] = .analyzing(nil)
         let fixed = recordings[i].sceneLocked ? recordings[i].scene : nil
         var result: Analysis
         refreshASRAvailability()
@@ -502,12 +506,15 @@ extension BeanStore {
         let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
         guard lightAnalysisUsesCloud else {
             var out: [String] = []
-            for (n, batch) in batches.enumerated() {
-                stages[recordingID] = .polishing(Double(n) / Double(max(1, batches.count)))
+            var completedBatches = 0
+            for batch in batches {
                 let cleaned = try await withLLM(task: .polish, tier: .light, recordingID: recordingID) { config in
                     try await Analyzer.polishBatch(batch, config: config)
                 }
                 out += cleaned
+                completedBatches += 1
+                // 只在批次成功返回后推进，失败不报进度。
+                stages[recordingID] = .polishing(StageProgress.fraction(completed: completedBatches, total: batches.count))
             }
             return out
         }
@@ -529,9 +536,12 @@ extension BeanStore {
                 guard let (i, batch) = iterator.next() else { break }
                 submit(i, batch)
             }
+            var completedBatches = 0
             for try await (index, cleaned, usage, config) in group {
-                stages[recordingID] = .polishing(Double(index) / Double(max(1, batches.count)))
                 results[index] = cleaned
+                // index 只负责回填原顺序；进度按实际成功返回的批次数前进。
+                completedBatches += 1
+                stages[recordingID] = .polishing(StageProgress.fraction(completed: completedBatches, total: batches.count))
                 recordLLMUsage(task: .polish, tier: .light, config: config, recordingID: recordingID, usage: usage)
                 if let (i, batch) = iterator.next() { submit(i, batch) }
             }

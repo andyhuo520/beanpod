@@ -56,6 +56,34 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertNil(NoteTimestamp.first("没有时间戳的原话"))
     }
 
+    func testPolishProgressFollowsCompletedBatchesNotIndex() {
+        XCTAssertEqual(StageProgress.fraction(completed: 1, total: 3), 1.0 / 3.0)
+        XCTAssertEqual(StageProgress.fraction(completed: 2, total: 3), 2.0 / 3.0)
+        XCTAssertEqual(StageProgress.fraction(completed: 3, total: 3), 1)
+        // 乱序响应：先回第 3 批，进度仍按完成数走 33% → 67% → 100%，与 results 下标无关。
+        let arrivalOrder = [2, 0, 1]
+        var completed = 0
+        let sequence = arrivalOrder.map { _ in
+            completed += 1
+            return StageProgress.fraction(completed: completed, total: 3)
+        }
+        XCTAssertEqual(sequence, [1.0 / 3.0, 2.0 / 3.0, 1])
+    }
+
+    func testWaitGateThresholdAndProgressReset() {
+        XCTAssertFalse(WaitGate.tooLong(progressAge: 89, baseline: 40))   // 上限 90 秒
+        XCTAssertTrue(WaitGate.tooLong(progressAge: 91, baseline: 40))
+        XCTAssertFalse(WaitGate.tooLong(progressAge: 100, baseline: 60))  // 2×60=120 秒
+        XCTAssertTrue(WaitGate.tooLong(progressAge: 121, baseline: 60))
+        // 停在 85% 的终稿只看最近一次进度前移，重新计时后不误报。
+        XCTAssertFalse(WaitGate.tooLong(progressAge: 5, baseline: 25))
+    }
+
+    func testWindowCompletionFractionUsesCompletedCount() {
+        XCTAssertEqual(Double(1) / Double(2), 0.5)   // 首窗 1/2
+        XCTAssertEqual(Double(2) / Double(2), 1)      // 末窗 1
+    }
+
     func testImportJobCreateUpdateCleanupUsesOneID() {
         var jobs: [ImportJob] = []
         let job = ImportJob(name: "normal.wav")

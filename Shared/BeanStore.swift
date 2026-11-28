@@ -156,6 +156,8 @@ final class BeanStore {
     var pendingNoteStyles: [UInt32: String] = [:]
     /// 每条录音当前这一步是什么时候开始的（ProcessingETA.swift 估剩余时间用）
     @ObservationIgnored var stageSince: [UInt32: Date] = [:]
+    /// 最近一次阶段百分比前移的时刻；终稿停在 85% 时用它判断是否超时等待。
+    @ObservationIgnored var stageProgressAt: [UInt32: Date] = [:]
     /// 这一批从什么时候开始处理的；都处理完了为空
     var batchSince: Date?
     /// 模型下载（ModelDownloader.swift）：转写模型、本机整理模型、声纹模型各一个。

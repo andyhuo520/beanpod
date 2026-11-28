@@ -19,12 +19,13 @@ extension BeanStore {
         var startsIn: TimeInterval?
         /// 转写进度（0…1），整理和排队时为空
         var fraction: Double?
-        /// 无进度的模型等待超过历史均值 2 倍或 90 秒时，提示仍在等待。
+        /// 距最近一次百分比前移的时间；没有过百分比时从阶段开始计时。
+        var progressAge: TimeInterval
+        /// 模型等待超过历史均值 2 倍或 90 秒时提示；终稿停在 85% 也算。排队不计。
         var waitingTooLong: Bool {
-            guard fraction == nil, stage != .queued else { return false }
-            // 没有上一次耗时基线时按 25 秒估；超过两倍或 90 秒提示仍在等待。
+            guard stage != .queued else { return false }
             let baseline = UserDefaults.standard.double(forKey: "etaAnalysisSeconds")
-            return elapsed > max(2 * (baseline > 0 ? baseline : 25), 90)
+            return WaitGate.tooLong(progressAge: progressAge, baseline: baseline)
         }
     }
 
@@ -40,6 +41,12 @@ extension BeanStore {
             if let prev = old[id], let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
             stageSince[id] = now
         }
+        // 百分比前移（含从等待态变成有数值）重新计时；终稿停在 85% 也能按最后前移时刻判超时。
+        for (id, new) in stages where old[id]?.progressValue != new.progressValue {
+            stageProgressAt[id] = now
+        }
+        for id in stages.keys where stageProgressAt[id] == nil { stageProgressAt[id] = stageSince[id] ?? now }
+        for id in Array(stageProgressAt.keys) where stages[id] == nil { stageProgressAt[id] = nil }
         for (id, prev) in old where stages[id] == nil {
             if let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
             stageSince[id] = nil
@@ -98,13 +105,16 @@ extension BeanStore {
             case .queued:
                 remaining = 0
             }
-            items.append(ETA(id: id, stage: stage, elapsed: elapsed, remaining: remaining, fraction: fraction))
+            let progressAge = now.timeIntervalSince(stageProgressAt[id] ?? stageSince[id] ?? now)
+            items.append(ETA(id: id, stage: stage, elapsed: elapsed, remaining: remaining,
+                             fraction: fraction, progressAge: progressAge))
             ahead += remaining
         }
         for id in workQueue where stages[id] == .queued {
             guard let r = recordings.first(where: { $0.id == id }) else { continue }
             let own = transcribeEstimate(r) + analysisSeconds
-            items.append(ETA(id: id, stage: .queued, elapsed: 0, remaining: ahead + own, startsIn: ahead))
+            items.append(ETA(id: id, stage: .queued, elapsed: 0, remaining: ahead + own,
+                             startsIn: ahead, fraction: nil, progressAge: 0))
             ahead += own
         }
         return (items, ahead)
@@ -125,6 +135,15 @@ extension BeanStore {
 }
 
 extension BeanStore.Stage {
+    /// 当前阶段的百分比；nil 表示等待态。
+    var progressValue: Double? {
+        switch self {
+        case .queued, .extractingPeople: nil
+        case .diarizing(let f), .polishing(let f): f
+        case .transcribing(let f), .analyzing(let f): f
+        }
+    }
+
     /// 只看是哪一步，不管转写进度的数字
     var kind: Int {
         switch self {

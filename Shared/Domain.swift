@@ -388,6 +388,21 @@ nonisolated struct Todo: Codable, Equatable, Identifiable {
     var done = false
 }
 
+/// 模型等待超时判定：历史均值 2 倍或 90 秒取大；队列等待不进入这里。
+nonisolated enum WaitGate {
+    static func tooLong(progressAge: TimeInterval, baseline: Double) -> Bool {
+        progressAge > max(2 * (baseline > 0 ? baseline : 25), 90)
+    }
+}
+
+/// 按「已成功完成的批次」计算阶段进度，与实际返回顺序无关。
+nonisolated enum StageProgress {
+    static func fraction(completed: Int, total: Int) -> Double {
+        guard total > 0 else { return 1 }
+        return min(1, max(0, Double(completed) / Double(total)))
+    }
+}
+
 /// 进度单调护栏：同一阶段的更新只前进不后退；nil 表示未知，交给 UI 显示等待态。
 nonisolated enum ProgressGate {
     static func apply(_ next: Double?, after previous: Double?) -> Double? {
