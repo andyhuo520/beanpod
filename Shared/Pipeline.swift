@@ -126,7 +126,8 @@ extension BeanStore {
 
     /// 转写并整理一条录音。已有文字稿时只重新整理。
     func process(_ id: UInt32, retranscribe: Bool = false, cloud: Bool = false, style: String? = nil) {
-        guard recordings.contains(where: { $0.id == id && $0.downloaded }), stages[id] == nil else { return }
+        guard recordings.contains(where: { $0.id == id && $0.downloaded }),
+              ProcessingGate.canStart(stageActive: stages[id] != nil, polishing: polishing.contains(id)) else { return }
         // 重新转写：旧文字稿先留着，新的转出来了再换；转失败了旧的还在
         if retranscribe { retranscribing.insert(id) }
         if cloud { viaCloud.insert(id) }
@@ -248,6 +249,7 @@ extension BeanStore {
         // 人物摘要排在润色之后、同一个串行队列里跑：模型还开着，不会被队列收尾时的 stop 打断
         let attributed = (try? peopleDB?.listUtterances(recordingID: id))?.contains { $0.personID != nil } ?? false
         if attributed, localLLMReady, LocalLLM.modelURL != nil {
+            stages[id] = .extractingPeople
             await runPeopleInsights(id)
         }
         #else
@@ -384,7 +386,7 @@ extension BeanStore {
             saveLibrary()
             return
         }
-        stages[id] = .analyzing
+        stages[id] = .analyzing(0.10)
         let fixed = recordings[i].sceneLocked ? recordings[i].scene : nil
         var result: Analysis
         refreshASRAvailability()
@@ -410,6 +412,7 @@ extension BeanStore {
                 let material = flagged.isEmpty ? prepared : prepared
                     + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n"
                     + flagged.map { "- " + $0 }.joined(separator: "\n")
+                stages[id] = .analyzing(0.85)   // 分块摘要完成，进入终稿合成
                 result = try await withLLM(task: .analyzeFinal, tier: .primary, recordingID: id) { config in
                     let res = try await Analyzer.synthesizeDetailed(
                         material: material,
@@ -490,7 +493,8 @@ extension BeanStore {
         let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
         guard lightAnalysisUsesCloud else {
             var out: [String] = []
-            for batch in batches {
+            for (n, batch) in batches.enumerated() {
+                stages[recordingID] = .polishing(Double(n) / Double(max(1, batches.count)))
                 let cleaned = try await withLLM(task: .polish, tier: .light, recordingID: recordingID) { config in
                     try await Analyzer.polishBatch(batch, config: config)
                 }
@@ -517,6 +521,7 @@ extension BeanStore {
                 submit(i, batch)
             }
             for try await (index, cleaned, usage, config) in group {
+                stages[recordingID] = .polishing(Double(index) / Double(max(1, batches.count)))
                 results[index] = cleaned
                 recordLLMUsage(task: .polish, tier: .light, config: config, recordingID: recordingID, usage: usage)
                 if let (i, batch) = iterator.next() { submit(i, batch) }
@@ -529,7 +534,7 @@ extension BeanStore {
     func polishRecording(_ id: UInt32) {
         guard let rec = recordings.first(where: { $0.id == id }),
               !rec.segments.isEmpty,
-              !polishing.contains(id) else { return }
+              ProcessingGate.canStart(stageActive: stages[id] != nil, polishing: polishing.contains(id)) else { return }
         refreshASRAvailability()
         guard lightAnalysisAvailable else {
             problem = Problem(
@@ -540,9 +545,10 @@ extension BeanStore {
             return
         }
         polishing.insert(id)
+        stages[id] = .polishing(0)
         let lines = rec.segments.map(\.text)
         Task {
-            defer { polishing.remove(id) }
+            defer { polishing.remove(id); stages[id] = nil }
             do {
                 await QwenASR.shared.stop()
                 let cleaned = try await polishSegmentsWithLLM(lines, recordingID: id)
@@ -1420,7 +1426,8 @@ extension BeanStore {
     }
 
     @discardableResult
-    func importFileAsync(_ file: URL, consume: Bool = true, processNow: Bool = true) async -> UInt32? {
+    func importFileAsync(_ file: URL, consume: Bool = true, processNow: Bool = true,
+                         onProgress: (@Sendable (Double?) -> Void)? = nil) async -> UInt32? {
         let key = file.standardizedFileURL.path
         guard importingFiles.insert(key).inserted else { return nil }
         importingCount += 1
@@ -1462,12 +1469,24 @@ extension BeanStore {
         let id = allocateRecordingID()
         defer { reservedImportIDs.remove(id) }
         let dest = wavURL(id)
+        let jobID = UUID()
+        importJobs.append(ImportJob(name: name))
+        defer { importJobs.removeAll { $0.id == jobID } }
+        let report: @Sendable (Double?) -> Void = { [weak self] p in
+            Task { @MainActor in
+                if let k = self?.importJobs.firstIndex(where: { $0.id == jobID }) {
+                    self?.importJobs[k].progress = p
+                    if p == nil { self?.importJobs[k].phase = "正在转换音频格式（等待模型/工具）" }
+                }
+            }
+            onProgress?(p)
+        }
         if !consume {
             toast("arrow.down.doc", String(localized: "正在后台导入「\(file.lastPathComponent)」…"))
         }
         do {
             let result = try await Task.detached(priority: .userInitiated) {
-                try AudioStream.transcodeToMono16kWAV(from: file, to: dest, minSamples: 1601)
+                try AudioStream.transcodeToMono16kWAV(from: file, to: dest, minSamples: 1601, onProgress: report)
             }.value
             var rec = Recording(id: id, size: UInt32(clamping: result.byteSize), date: .now, duration: result.duration)
             rec.downloaded = true; rec.origin = "导入的音频"; rec.title = name

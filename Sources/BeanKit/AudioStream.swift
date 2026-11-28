@@ -356,14 +356,26 @@ public enum AudioStream: Sendable {
         return out
     }
 
-    public static func transcodeToMono16kWAV(from sourceURL: URL, to destURL: URL, minSamples: Int = 1601) throws -> WAVWriteResult {
+    /// onProgress 传 nil 表示未知进度（如 ffmpeg 兜底），UI 应显示等待状态而非虚标 0%。
+    public static func transcodeToMono16kWAV(from sourceURL: URL, to destURL: URL, minSamples: Int = 1601,
+                                             onProgress: (@Sendable (Double?) -> Void)? = nil) throws -> WAVWriteResult {
         if let reader = try? Mono16kStreamReader(url: sourceURL) {
             let writer = try WAVStreamWriter(destination: destURL)
+            var lastReport = Date.distantPast
+            var lastPercent = -1
             do {
                 while !reader.isAtEnd {
                     let chunk = try reader.readNext()
                     if chunk.isEmpty { break }
                     try writer.append(chunk)
+                    let total = max(1, reader.estimatedTotalFrames)
+                    let fraction = min(0.99, max(0, Double(reader.framesDelivered) / Double(total)))
+                    let percent = Int(fraction * 100)
+                    let now = Date.now
+                    if let onProgress, percent != lastPercent, now.timeIntervalSince(lastReport) >= 0.1 {
+                        lastReport = now; lastPercent = percent
+                        onProgress(fraction)
+                    }
                 }
                 return try writer.finish(minSamples: minSamples)
             } catch let err as AudioStreamError {
@@ -382,6 +394,7 @@ public enum AudioStream: Sendable {
         }
 
         #if os(macOS)
+        onProgress?(nil)   // ffmpeg 兜底没有可靠进度，交给 UI 显示等待状态
         guard let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw AudioStreamError.unreadable
         }

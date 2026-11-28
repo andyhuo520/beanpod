@@ -56,6 +56,14 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertNil(NoteTimestamp.first("没有时间戳的原话"))
     }
 
+    func testProcessingGateIsMutuallyExclusiveAndReleasesForRetry() {
+        XCTAssertTrue(ProcessingGate.canStart(stageActive: false, polishing: false))
+        XCTAssertFalse(ProcessingGate.canStart(stageActive: true, polishing: false))
+        XCTAssertFalse(ProcessingGate.canStart(stageActive: false, polishing: true))
+        // 失败后两处槽位都清掉，同一阶段可重试。
+        XCTAssertTrue(ProcessingGate.canStart(stageActive: false, polishing: false))
+    }
+
     func testPendingStyleWinsOnFirstAttemptAndRetry() {
         let first = NoteStyleResolver.resolve(existing: "digitalLife", pending: "journal",
                                               isMaterial: false, defaultMaterial: "deepStudy", defaultPersonal: "digitalLife")

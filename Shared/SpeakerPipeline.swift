@@ -90,6 +90,7 @@ extension BeanStore {
     /// 路径 A：先声纹分割、提取声纹并与人物库匹配、再按「说话人切换边界 + 停顿」切块送本机 ASR。
     /// 返回带 `speaker` 与 `end` 的句子；分人区间（发言归属）幂等写入人物库，人工归属保留并重新套到新句子上。
     func transcribeWithSpeakers(_ id: UInt32, progress: @Sendable @escaping (Double) -> Void) async throws -> [Segment] {
+        stages[id] = .diarizing(0.10)   // VAD 扫窗起点
         let url = wavURL(id)
         let isLong = (recordings.first(where: { $0.id == id })?.duration ?? 0) > 15 * 60
         let source = isLong ? try? WindowedAudioSource(url) : nil
@@ -109,6 +110,7 @@ extension BeanStore {
         // 短音频用内存采样，长音频走磁盘抽样；全篇参考电平让相对响度门控对远场轻声也生效。
         let profile = samples.map { SpeechQuality.profile($0) } ?? SpeechQuality.profile(url: url)
         // 顺序：分人 + 声纹（过质量门控）→ 释放 ONNX → QwenASR → 用转写结果回筛 → 匹配与写库。
+        stages[id] = .diarizing(0.90)   // Pyannote 完成，声纹提取收尾
         let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
 

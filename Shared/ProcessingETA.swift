@@ -19,6 +19,13 @@ extension BeanStore {
         var startsIn: TimeInterval?
         /// 转写进度（0…1），整理和排队时为空
         var fraction: Double?
+        /// 无进度的模型等待超过历史均值 2 倍或 90 秒时，提示仍在等待。
+        var waitingTooLong: Bool {
+            guard fraction == nil, stage != .queued else { return false }
+            // 没有上一次耗时基线时按 25 秒估；超过两倍或 90 秒提示仍在等待。
+            let baseline = UserDefaults.standard.double(forKey: "etaAnalysisSeconds")
+            return elapsed > max(2 * (baseline > 0 ? baseline : 25), 90)
+        }
     }
 
     /// 每秒能转写几秒音频（本机模型通常十几倍速）。没测过时先按 8 倍估。
@@ -44,15 +51,15 @@ extension BeanStore {
         guard took > 1, let r = recordings.first(where: { $0.id == id }) else { return }
         let d = UserDefaults.standard
         switch stage {
-        case .transcribing:
+        case .transcribing, .diarizing:
             // 转失败了（没有文字稿）不算
             guard !r.segments.isEmpty, r.duration > 5 else { return }
             let speed = r.duration / took
             d.set(d.double(forKey: "etaASRSpeed") > 0 ? asrSpeed * 0.6 + speed * 0.4 : speed, forKey: "etaASRSpeed")
-        case .analyzing:
+        case .analyzing, .extractingPeople:
             guard r.isAnalyzed else { return }
             d.set(d.double(forKey: "etaAnalysisSeconds") > 0 ? analysisSeconds * 0.6 + took * 0.4 : took, forKey: "etaAnalysisSeconds")
-        case .queued:
+        case .queued, .polishing:
             break
         }
     }
@@ -74,12 +81,20 @@ extension BeanStore {
             var remaining: TimeInterval
             var fraction: Double?
             switch stage {
+            case .diarizing(let f):
+                fraction = f
+                remaining = f > 0.08 ? elapsed * (1 - f) / f : max(3, transcribeEstimate(r) * 0.4 - elapsed)
+                remaining += analysisSeconds
             case .transcribing(let f):
                 fraction = f
-                remaining = f > 0.08 ? elapsed * (1 - f) / f : max(3, transcribeEstimate(r) - elapsed)
+                remaining = f.map { $0 > 0.08 ? elapsed * (1 - $0) / $0 : max(3, transcribeEstimate(r) - elapsed) }
+                    ?? max(3, transcribeEstimate(r) - elapsed)
                 remaining += analysisSeconds
-            case .analyzing:
-                remaining = max(3, analysisSeconds - elapsed)
+            case .analyzing(let f):
+                fraction = f
+                remaining = f.map { max(3, analysisSeconds * (1 - $0)) } ?? max(3, analysisSeconds - elapsed)
+            case .polishing, .extractingPeople:
+                remaining = max(3, analysisSeconds * 0.4 - elapsed)
             case .queued:
                 remaining = 0
             }
@@ -112,6 +127,13 @@ extension BeanStore {
 extension BeanStore.Stage {
     /// 只看是哪一步，不管转写进度的数字
     var kind: Int {
-        switch self { case .queued: 0; case .transcribing: 1; case .analyzing: 2 }
+        switch self {
+        case .queued: 0
+        case .diarizing: 1
+        case .transcribing: 2
+        case .analyzing: 3
+        case .polishing: 4
+        case .extractingPeople: 5
+        }
     }
 }

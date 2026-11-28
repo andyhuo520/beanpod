@@ -76,7 +76,10 @@ extension BeanStore {
             // 进度行形如「BP  43.2%」
             guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
             Task { @MainActor in
-                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) { self?.linkJobs[k].progress = percent / 100 }
+                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) {
+                    self?.linkJobs[k].phase = "下载音轨"
+                    self?.linkJobs[k].progress = 0.85 * percent / 100
+                }
             }
         }
         // 在豆仓里登录过这个平台：带上登录状态
@@ -270,7 +273,10 @@ extension BeanStore {
         let onProgress: @Sendable (String) -> Void = { [weak self] line in
             guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
             Task { @MainActor in
-                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) { self?.linkJobs[k].progress = percent / 100 }
+                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) {
+                    self?.linkJobs[k].phase = "下载音轨"
+                    self?.linkJobs[k].progress = 0.85 * percent / 100
+                }
             }
         }
         let again = await Self.runTool(tool, login + route + retryArgs, onLine: onProgress)
@@ -286,14 +292,29 @@ extension BeanStore {
     /// video：手上已有的视频文件（按规则决定留不留画面）；fetchVideo：只下了声音，要留画面时另外去下一份（yt-dlp 那一路）。
     func finishLinkImport(_ id: UUID, audio: URL, title: String, author: String, page: String, platform: String, cues: [SubtitleParser.Cue],
                           video: URL? = nil, fetchVideo: Bool = false, expectedDuration: Double? = nil) async {
-        if let k = linkJobs.firstIndex(where: { $0.id == id }) { linkJobs[k].title = title; linkJobs[k].progress = 1 }
+        if let k = linkJobs.firstIndex(where: { $0.id == id }) {
+            linkJobs[k].title = title
+            linkJobs[k].phase = "正在转换音频格式"
+            linkJobs[k].progress = 0.85   // 下载已占满 0–85%，转码从 85% 起
+        }
         // 贴的是短链时，导入前认不出是哪条；解析出作品页后再查一次，导入过的不再放一份
         if let old = importedRecording(for: page) {
             addLog("链接导入：「\(title)」之前导入过（\(old.id)），这次下的不留")
             toast("checkmark.circle", String(localized: "导入过了，在素材里：\(String((old.title ?? title).prefix(18)))"))
             return
         }
-        guard let rid = await importFileAsync(audio, consume: true, processNow: false),
+        let transcodeProgress: @Sendable (Double?) -> Void = { [weak self] p in
+            Task { @MainActor in
+                guard let self, let k = self.linkJobs.firstIndex(where: { $0.id == id }) else { return }
+                self.linkJobs[k].phase = "正在转换音频格式"
+                if let p {
+                    self.linkJobs[k].progress = 0.85 + 0.15 * p
+                } else {
+                    self.linkJobs[k].progress = nil   // 未知进度：UI 用流动条，不虚标
+                }
+            }
+        }
+        guard let rid = await importFileAsync(audio, consume: true, processNow: false, onProgress: transcodeProgress),
               let k = recordings.firstIndex(where: { $0.id == rid }) else {
             problem = Problem(title: String(localized: "这条\(platform)链接没能导入"), detail: String(localized: "声音下下来了，但豆仓读不出这个音频文件。"))
             return
@@ -315,6 +336,11 @@ extension BeanStore {
             recordings[k].segments = cues.map { Segment(start: $0.start, text: applyVocabulary($0.text)) }
             recordings[k].transcript = recordings[k].segments.map(\.text).joined(separator: "\n")
             recordings[k].transcribedBy = "平台字幕"
+        }
+        // 时长核验与入库都完成后才置 100%，不留「下载完就假完成」。
+        if let k = linkJobs.firstIndex(where: { $0.id == id }) {
+            linkJobs[k].phase = "校验完成"
+            linkJobs[k].progress = 1
         }
         saveLibrary()
         addLog("链接导入完成：\(rid)「\(title)」\(cues.count >= 3 ? "，用了平台字幕 \(cues.count) 句" : "")")

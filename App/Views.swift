@@ -169,25 +169,43 @@ struct RootView: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.wifi?.phase)
         .overlay(alignment: .top) {
-            // 正在从链接导入：下载要等一会儿，一直挂着让人知道进行到哪了
+            // 链接下载 0–85%、转码 85–100%；本地导入展示真实转码进度。
             if let job = store.linkJobs.first, store.wifi == nil {
                 HStack(spacing: 12) {
                     Image(systemName: "arrow.down.to.line").font(.title3).foregroundStyle(Theme.accent)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
                             Text(job.title.map { String(localized: "正在导入「\(String($0.prefix(16)))」") } ?? String(localized: "正在下载\(job.platform)的内容…")).font(.callout.weight(.medium)).lineLimit(1)
+                            Text(job.phase).font(.caption).foregroundStyle(Theme.warm500)
                             if let p = job.progress { Text("\(Int(p * 100))%").font(.callout).monospacedDigit().foregroundStyle(.secondary) }
                             if store.linkJobs.count > 1 { Text("后面还有 \(store.linkJobs.count - 1) 条").font(.caption).foregroundStyle(.tertiary) }
                         }
                         if let p = job.progress { ProgressView(value: p).tint(Theme.accent) } else { ProgressView().progressViewStyle(.linear).tint(Theme.accent) }
                     }
-                    .frame(width: 260, alignment: .leading)
+                    .frame(width: 300, alignment: .leading)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .glassEffect(.regular, in: .rect(cornerRadius: Theme.Radius.panel))
                 .padding(.top, store.banner == nil ? 10 : 56)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .accessibilityElement(children: .combine)
+            } else if let job = store.importJobs.first {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.and.arrow.down").font(.title3).foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text("正在导入「\(job.name)」").font(.callout.weight(.medium)).lineLimit(1)
+                            Text(job.phase).font(.caption).foregroundStyle(Theme.warm500)
+                            if let p = job.progress { Text("\(Int(p * 100))%").font(.callout).monospacedDigit().foregroundStyle(.secondary) }
+                        }
+                        if let p = job.progress { ProgressView(value: p).tint(Theme.accent) } else { ProgressView().progressViewStyle(.linear).tint(Theme.accent) }
+                    }
+                    .frame(width: 300, alignment: .leading)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .glassEffect(.regular, in: .rect(cornerRadius: Theme.Radius.panel))
+                .padding(.top, store.banner == nil ? 10 : 56)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.linkJobs.first?.id)
@@ -427,6 +445,7 @@ struct Sidebar: View {
                 .padding(.bottom, 8)
                 .accessibilityLabel("最近删除，\(store.trash.count) 条")
             }
+            globalProgressCapsule
             Divider().overlay(Theme.warm200.opacity(0.6)).padding(.horizontal, -16).padding(.bottom, 14)
             HStack(spacing: 6) {
                 DeviceChip()
@@ -435,6 +454,46 @@ struct Sidebar: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
+    }
+
+    /// 侧栏底部全局进度胶囊：任意页面都能看到下载/导入/处理进度，点击跳到录音页。
+    @ViewBuilder private var globalProgressCapsule: some View {
+        let stage = store.stages.values.first
+        let link = store.linkJobs.first(where: { $0.working || ($0.progress ?? 0) > 0 })
+        let imported = store.importJobs.first
+        let label: String? = if let stage {
+            switch stage {
+            case .queued: "排队中"
+            case .diarizing: "声纹分人"
+            case .transcribing: "转写"
+            case .analyzing: "整理纪要"
+            case .polishing: "润色"
+            case .extractingPeople: "人物整理"
+            }
+        } else if let link { link.phase } else if let imported { imported.phase } else { nil }
+        let fraction: Double? = if let stage {
+            switch stage {
+            case .queued: nil
+            case .diarizing(let f), .polishing(let f): f
+            case .transcribing(let f), .analyzing(let f): f
+            case .extractingPeople: nil
+            }
+        } else if let link { link.progress } else if let imported { imported.progress } else { nil }
+        if let label {
+            Button { nav.route = .all } label: {
+                HStack(spacing: 8) {
+                    ProgressView(value: fraction).progressViewStyle(.linear).frame(width: 90)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warm800)
+                        Text(fraction.map { "\(Int($0 * 100))%" } ?? "等待中…").font(.system(size: 10)).foregroundStyle(Theme.warm500)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Theme.warm100.opacity(0.8), in: .rect(cornerRadius: Theme.Radius.card))
+            }
+            .buttonStyle(.plain).padding(.bottom, 10)
+        }
     }
 
     /// 项目：小标题、加号，下面一个个项目。右键可以改名、删掉。
@@ -777,10 +836,24 @@ struct StageBadge: View {
             switch stage {
             case .queued:
                 Image(systemName: "clock"); Text("排队中")
+            case .diarizing(let f):
+                ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("声纹分人 \(Int(f * 100))%")
             case .transcribing(let f):
-                ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("转写 \(Int(f * 100))%")
-            case .analyzing:
-                ProgressView().controlSize(.small); Text("整理中")
+                if let f {
+                    ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("转写 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("转写中 · 等待模型")
+                }
+            case .analyzing(let f):
+                if let f {
+                    ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("整理 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("整理中")
+                }
+            case .polishing(let f):
+                ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("润色 \(Int(f * 100))%")
+            case .extractingPeople:
+                ProgressView().controlSize(.small); Text("人物整理中")
             }
         }
         .font(.caption).foregroundStyle(.secondary)
@@ -1690,10 +1763,24 @@ struct RecordingDetail: View {
             switch stage {
             case .queued:
                 Image(systemName: "clock"); Text("排队中，等前面的处理完")
+            case .diarizing(let f):
+                ProgressView(value: f).frame(width: 140); Text("正在声纹分人 \(Int(f * 100))%")
             case .transcribing(let f):
-                ProgressView(value: f).frame(width: 140); Text("正在本机转写 \(Int(f * 100))%")
-            case .analyzing:
-                ProgressView().controlSize(.small); Text("正在判断场景、整理纪要…")
+                if let f {
+                    ProgressView(value: f).frame(width: 140); Text("正在本机转写 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("正在转写 · 等待模型返回…")
+                }
+            case .analyzing(let f):
+                if let f {
+                    ProgressView(value: f).frame(width: 140); Text("正在整理纪要 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("正在判断场景、整理纪要…")
+                }
+            case .polishing(let f):
+                ProgressView(value: f).frame(width: 140); Text("正在用 AI 润色文字稿 \(Int(f * 100))%")
+            case .extractingPeople:
+                ProgressView().controlSize(.small); Text("正在整理人物背景与往来…")
             }
         }
         .font(.callout).foregroundStyle(.secondary)

@@ -347,6 +347,17 @@ nonisolated struct LinkJob: Identifiable, Equatable {
     var working = false
     /// 导入时单独勾的「保留画面」；nil 表示按设置里的规则。
     var keepVideo: Bool?
+    /// 当前阶段：下载音轨 / 正在转换音频格式 / 校验入库。
+    var phase: String = "下载音轨"
+}
+
+/// 本地文件导入任务：展示真实转码进度，失败后由调用方移除。
+nonisolated struct ImportJob: Identifiable, Equatable {
+    let id = UUID()
+    var name: String
+    var phase: String = "正在转换音频格式"
+    /// nil 表示 ffmpeg 兜底等未知进度，UI 显示流动条。
+    var progress: Double?
 }
 
 nonisolated struct NoteSection: Codable, Equatable, Identifiable {
@@ -375,6 +386,11 @@ nonisolated struct Todo: Codable, Equatable, Identifiable {
     var id = UUID()
     var text: String
     var done = false
+}
+
+/// 自动整理与手动润色共用一条处理槽位，双向互斥；失败后槽位释放即可重试。
+nonisolated enum ProcessingGate {
+    static func canStart(stageActive: Bool, polishing: Bool) -> Bool { !stageActive && !polishing }
 }
 
 /// 本次请求的待提交风格优先于已落盘风格；失败时它仍在 pending 里，重试仍用同一模板。

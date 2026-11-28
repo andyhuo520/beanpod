@@ -412,8 +412,11 @@ struct Hero: View {
         if cheering, store.stages.isEmpty { return String(localized: "连上啦，随时可以开始。") }
         if let stage = store.stages.values.first {
             switch stage {
+            case .diarizing: return String(localized: "正在按声音把说话人分开…")
             case .transcribing: return String(localized: "正在把录音变成文字…")
             case .analyzing: return String(localized: "正在想这是什么场合、该记哪些重点…")
+            case .polishing: return String(localized: "正在把句子理顺…")
+            case .extractingPeople: return String(localized: "正在整理人物资料…")
             case .queued: return String(localized: "马上就来。")
             }
         }

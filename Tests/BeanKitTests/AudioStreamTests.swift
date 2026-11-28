@@ -128,6 +128,29 @@ private func writeSyntheticFloatWAV(
     #expect(delivered < frames)   // 出错的那一批整批丢弃；transcodeToMono16kWAV 会删掉临时 WAV 再走 ffmpeg
 }
 
+@Test func transcodeReportsBoundedProgress() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let src = dir.appendingPathComponent("progress.wav")
+    let frames = 132_300
+    try writeSyntheticFloatWAV(to: src, sampleRate: 44_100, channels: 1, frameCount: frames) { _, i in
+        0.3 * sin(Float(2.0 * Double.pi * 440.0 * Double(i) / 44_100))
+    }
+    final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [Double] = []
+        func add(_ v: Double) { lock.lock(); values.append(v); lock.unlock() }
+    }
+    let box = Box()
+    let result = try AudioStream.transcodeToMono16kWAV(from: src, to: dir.appendingPathComponent("out.wav")) { p in
+        if let p { box.add(p) }
+    }
+    #expect(result.sampleCount > 0)
+    #expect(!box.values.isEmpty)
+    #expect(box.values.allSatisfy { $0 >= 0 && $0 <= 0.99 })
+    #expect(box.values.last! >= box.values.first!)
+}
+
 @Test func mixesTwoTracksWithPositiveAndNegativeOffsetStreaming() throws {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

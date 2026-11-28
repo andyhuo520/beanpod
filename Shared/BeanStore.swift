@@ -26,6 +26,8 @@ final class BeanStore {
     var projects: [Project] = []
     /// 正在从链接导入的内容（见 App/LinkImport.swift，目前只有 Mac 上有）。
     var linkJobs: [LinkJob] = []
+    /// 本地文件转码导入任务（真实转码进度）。
+    var importJobs: [ImportJob] = []
     @ObservationIgnored var linkWorker: Task<Void, Never>?
     /// 有一条链接要登录才能下，等用户去登录。
     var linkLogin: LinkLoginRequest?
@@ -192,7 +194,14 @@ final class BeanStore {
 
     let settings = AppSettings()
 
-    enum Stage: Equatable { case queued, transcribing(Double), analyzing }
+    enum Stage: Equatable {
+        case queued
+        case diarizing(Double)        // VAD 0–15%，Pyannote 15–80%，声纹 80–100%
+        case transcribing(Double?)    // 本机/云端有进度；系统识别 nil 显示流动条
+        case analyzing(Double?)       // 分块 0.10+0.70*done/total，终稿 0.85；短文 nil
+        case polishing(Double)        // 按 30 句批次
+        case extractingPeople
+    }
 
     // 播放
     var playingID: UInt32?
