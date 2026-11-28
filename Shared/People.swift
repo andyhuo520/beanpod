@@ -21,6 +21,8 @@ nonisolated struct Person: Identifiable, Equatable, Sendable, Codable {
     var note: String
     var createdAt: Date
     var lastMetAt: Date?
+    /// 头像键："" 按 UUID 稳定映射；`preset:01..12`、`file:<uuid>.jpg`、`initial` 见 Phase 3。
+    var avatarKey: String = ""
 
     /// 给待认识声音看的内部编号（A、B、…、Z、AA、AB）。
     var strangerLabel: String {

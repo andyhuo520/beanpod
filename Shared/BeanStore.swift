@@ -159,6 +159,9 @@ final class BeanStore {
     var llmJob: DownloadJob?
     #if os(macOS)
     var speakerJob: DownloadJob?
+    /// 语音降噪模型（Silero VAD）是可选补充件：缺它不阻断旧两件套用户分人。
+    var vadJob: DownloadJob?
+    var vadModelReady = false
     /// 声纹模型是否就绪（分割 + 声纹向量都在）。存起来而不是每次查磁盘，界面才跟得上下载完成。
     var speakerModelsReady = false
     #endif

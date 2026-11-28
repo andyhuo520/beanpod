@@ -49,6 +49,17 @@ nonisolated enum SpeakerModels {
             URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx")!,
         ])
 
+    /// Silero VAD：固定 csukuangfj/vad rev fba88cd2…，1,807,522 字节。
+    /// 严禁使用 k2-fsa/sherpa-onnx GitHub Release 的同名文件（SHA-256 不一致，643,854 字节）。
+    static let sileroVAD = ModelFile(
+        name: "silero_vad.onnx",
+        repo: "csukuangfj/vad",
+        revision: "fba88cd2e921609e7675c3aaf51e0b9b295da4bc",
+        size: 1_807_522,
+        sha256: "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28",
+        allowedSources: [.huggingface, .hfMirror])
+
     /// 首选模型集合：分割 + CAM++。用户点「下载」时一次性装这两份。
+    /// VAD 是可选的补充件，不能阻塞只有旧两件套的用户（speakerPipelineReady 保持原判定）。
     static let defaults: [ModelFile] = [segmentation, embeddingCAMPP]
 }

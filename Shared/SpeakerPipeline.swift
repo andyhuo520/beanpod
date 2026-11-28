@@ -106,10 +106,8 @@ extension BeanStore {
         }
         guard !diar.isEmpty else { throw SpeakerPipelineError.noSpeakerSegments }
 
-        // 分人结果写进人物库：自动署名已有人物；没认出的先缓存，等场景确定后再决定建不建卡
-        await attributeSpeakers(id, samples: samples, source: source, diar: diar)
-
-        // 声纹引擎占着 ONNX 内存，转写前先释放，避免与 QwenASR/LocalLLM 叠加
+        // 顺序：分人 + 声纹（过质量门控）→ 释放 ONNX → QwenASR → 用转写结果回筛 → 匹配与写库。
+        let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar)
         await SpeakerEngine.shared.reset()
 
         var segments: [Segment] = []
@@ -145,6 +143,7 @@ extension BeanStore {
         }
         progress(1)
         applyManualAttribution(id, to: &segments)
+        attributeSpeakers(id, embeddings: embeddings, diar: diar, segments: segments)
         return segments
     }
 
@@ -166,7 +165,7 @@ extension BeanStore {
             if let loaded { diar = await SpeakerEngine.shared.diarize(samples: loaded) } else { diar = [] }
         }
         guard !diar.isEmpty else { return }
-        await attributeSpeakers(id, samples: samples, source: source, diar: diar)
+        let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar)
         await SpeakerEngine.shared.reset()
 
         let whole = segments.count == 1 && segments[0].start == 0
@@ -177,6 +176,7 @@ extension BeanStore {
         let speakers = SpeakerAlignment.segmentSpeakers(segments: spans, runs: runs)
         for n in segments.indices where speakers[n] != nil { segments[n].speaker = speakers[n] }
         applyManualAttribution(id, to: &segments)
+        attributeSpeakers(id, embeddings: embeddings, diar: diar, segments: segments)
     }
 
     /// 升级前就转写好的存量录音（没走过声纹）：本地有 WAV、人物库里还没有它的发言记录时，补一次分人对齐。
@@ -190,19 +190,41 @@ extension BeanStore {
         saveLibrary()
     }
 
-    /// 分人后提取声纹、与人物库比对，并把区间写进发言表。
-    private func attributeSpeakers(_ id: UInt32, samples: [Float]?, source: WindowedAudioSource?,
-                                   diar: [SpeakerEngine.DiarizedSegment]) async {
-        let embeddings: [SpeakerEngine.Embedding]
-        if let source {
-            embeddings = await embeddingsFromSource(source, diar: diar)
-        } else if let samples {
-            embeddings = await SpeakerEngine.shared.embeddings(for: samples, segments: diar)
-        } else {
-            embeddings = []
-        }
-        let matches = matchSpeakers(id, diar: diar, embeddings: embeddings)
+    /// 第一步：分人结果上提声纹（过声学质量门控），此后再释放 ONNX 引擎。
+    private func extractEmbeddings(samples: [Float]?, source: WindowedAudioSource?,
+                                   diar: [SpeakerEngine.DiarizedSegment]) async -> [SpeakerEngine.Embedding] {
+        if let source { return await embeddingsFromSource(source, diar: diar) }
+        if let samples { return await SpeakerEngine.shared.embeddings(for: samples, segments: diar) }
+        return []
+    }
+
+    /// 最后一步：ASR 出字后回筛，再与人物库比对并把区间写进发言表。
+    private func attributeSpeakers(_ id: UInt32, embeddings: [SpeakerEngine.Embedding],
+                                   diar: [SpeakerEngine.DiarizedSegment], segments: [Segment]) {
+        let stats = Self.intelligibility(diar: diar, segments: segments)
+        let matches = matchSpeakers(id, diar: diar, embeddings: embeddings, stats: stats, segments: segments)
         persistSpeakerRuns(id, diar: diar, matches: matches)
+    }
+
+    /// 按本地说话人统计「有效转写时长 / 总时长 / 有效字速」，0 字噪声段不计入。
+    nonisolated static func intelligibility(diar: [SpeakerEngine.DiarizedSegment], segments: [Segment]) -> [Int: SpeechIntelligibility.Stats] {
+        var out: [Int: SpeechIntelligibility.Stats] = [:]
+        for s in diar {
+            if s.overlap { continue }
+            out[s.speaker, default: .init()].totalSeconds += max(0, s.end - s.start)
+        }
+        for seg in segments {
+            guard let spk = seg.speaker else { continue }
+            let chars = SpeechIntelligibility.effectiveCharCount(seg.text)
+            let duration = max(0, (seg.end ?? seg.start + 1) - seg.start)
+            var st = out[spk, default: .init()]
+            if chars >= 2 {
+                st.effectiveSeconds += min(duration, 12)   // 单段只按一句的量计，避免长静音被算成有效发言
+                st.effectiveChars += chars
+            }
+            out[spk] = st
+        }
+        return out
     }
 
     /// 逐段按需读窗提声纹：每段算完就释放，整条 4.5h 录音不会同时驻留 1 GB PCM。
@@ -222,7 +244,8 @@ extension BeanStore {
 
     /// 把每个本地说话人的声纹与人物库比对，得出「自动署名 / 建议确认 / 新人」三档结论。
     /// 没认出的缓存进 `pendingStrangerCandidates`，等场景确定后再决定是否建卡。
-    private func matchSpeakers(_ id: UInt32, diar: [SpeakerEngine.DiarizedSegment], embeddings: [SpeakerEngine.Embedding]) -> [Int: SpeakerMatchResult] {
+    private func matchSpeakers(_ id: UInt32, diar: [SpeakerEngine.DiarizedSegment], embeddings: [SpeakerEngine.Embedding],
+                               stats: [Int: SpeechIntelligibility.Stats], segments: [Segment]) -> [Int: SpeakerMatchResult] {
         guard let db = peopleDB, let rec = recordings.first(where: { $0.id == id }) else { return [:] }
 
         var bySpeaker: [Int: [SpeakerEngine.Embedding]] = [:]
@@ -254,7 +277,7 @@ extension BeanStore {
                 if let pid = res.personID { try? db.setLastMet(id: pid, rec.date) }
             case .suggest:
                 // 像某位已有人物但分数不够：记一条「建议确认」，人物页给出「就是 TA / 不是」
-                if let top = res.topCandidateID, let cand = stranger(spk, embs, channel), let clip = cand.longestClip {
+                if let top = res.topCandidateID, let cand = stranger(spk, embs, channel, stats: stats[spk], segments: segments), let clip = cand.longestClip {
                     // 回听入口给最长的那一段
                     try? db.recordJob(kind: "speaker_suggestion",
                                       payload: SpeakerSuggestion(id: "", recordingID: id, localSpeaker: spk, candidateID: top, score: res.score,
@@ -262,19 +285,28 @@ extension BeanStore {
                     strangers.append(cand)
                 }
             case .newPerson:
-                if let c = stranger(spk, embs, channel) { strangers.append(c) }
+                if let c = stranger(spk, embs, channel, stats: stats[spk], segments: segments) { strangers.append(c) }
             }
         }
         pendingStrangerCandidates[id] = strangers
         return results
     }
 
-    private func stranger(_ spk: Int, _ embs: [SpeakerEngine.Embedding], _ channel: VoiceChannel) -> StrangerCandidate? {
-        let sec = embs.map(\.duration).reduce(0, +)
+    private func stranger(_ spk: Int, _ embs: [SpeakerEngine.Embedding], _ channel: VoiceChannel,
+                          stats: SpeechIntelligibility.Stats?, segments: [Segment]) -> StrangerCandidate? {
+        // 有转写回筛结果时严格按可懂度门槛；0 字噪声段直接不建卡。
+        if let stats, !stats.qualifies { return nil }
+        let sec = stats?.effectiveSeconds ?? embs.map(\.duration).reduce(0, +)
         guard sec > 0 else { return nil }
+        let mine = segments.filter { $0.speaker == spk }
+        let candidates = mine.map { seg -> StrangerClips.Candidate in
+            let vector = embs.min { abs($0.start - seg.start) < abs($1.start - seg.start) }?.vector ?? []
+            return StrangerClips.Candidate(start: seg.start, end: seg.end ?? seg.start + 1, vector: vector,
+                                           effectiveChars: SpeechIntelligibility.effectiveCharCount(seg.text),
+                                           quality: 1)
+        }
         return StrangerCandidate(localSpeaker: spk, seconds: sec,
-                                 clips: StrangerClips.representative(embs.map { (start: $0.start, end: $0.end, vector: $0.vector) }),
-                                 channel: channel)
+                                 clips: StrangerClips.representative(candidates), channel: channel)
     }
 
     /// 场景确定后调用：对达标（≥ 30 秒清晰发言）、场景允许的近场声音建待认识卡并记代表样本。
@@ -283,7 +315,7 @@ extension BeanStore {
               let candidates = pendingStrangerCandidates.removeValue(forKey: id) else { return }
         guard !rec.blocksStrangerCreation(rec.scene) else { return }
 
-        for c in candidates where c.seconds >= SpeakerMatcher.minStrangerSeconds {
+        for c in candidates where c.seconds >= SpeakerMatcher.minStrangerSeconds && !c.clips.isEmpty {
             do {
                 let person = try db.createPerson(displayName: "", status: .pending)
                 // 代表原声逐段入库：每段是这句录音里连续的一句话，试听时听到的就是这一个人的声音

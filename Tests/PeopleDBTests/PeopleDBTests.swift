@@ -255,4 +255,97 @@ final class PeopleDBTests: XCTestCase {
         XCTAssertTrue(after.contains { $0.id == manual.id && $0.stale }, "软删的人工条目不得被恢复")
         XCTAssertTrue(after.contains { $0.id == fresh.id })
     }
+
+    /// 造一个真正的 v1 库：persons 没有 avatar_key，user_version=1，带一条旧格式 merge_log。
+    private func makeV1Library() throws -> URL {
+        let folder = tempDir.appendingPathComponent("PeopleV1", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("people.sqlite")
+        var handle: OpaquePointer?
+        guard sqlite3_open(url.path, &handle) == SQLITE_OK, let handle else { throw NSError(domain: "v1", code: 1) }
+        defer { sqlite3_close(handle) }
+        let primary = UUID(), secondary = UUID()
+        let schema = """
+        CREATE TABLE persons (id TEXT PRIMARY KEY, display_name TEXT NOT NULL DEFAULT '', stranger_index INTEGER NOT NULL,
+          color_index INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', is_me INTEGER NOT NULL DEFAULT 0,
+          note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, last_met_at REAL);
+        CREATE TABLE voice_samples (id TEXT PRIMARY KEY, person_id TEXT NOT NULL, source_kind TEXT NOT NULL, recording_id INTEGER,
+          start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, managed_file TEXT, channel TEXT NOT NULL DEFAULT 'unknown',
+          confirmed INTEGER NOT NULL DEFAULT 0, model_version TEXT NOT NULL DEFAULT '', embedding BLOB, content_hash TEXT NOT NULL DEFAULT '');
+        CREATE TABLE utterances (id TEXT PRIMARY KEY, recording_id INTEGER NOT NULL, audio_fingerprint TEXT NOT NULL,
+          start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, local_speaker INTEGER NOT NULL, overlap INTEGER NOT NULL DEFAULT 0,
+          person_id TEXT, source TEXT NOT NULL DEFAULT 'auto', score REAL NOT NULL DEFAULT 0, model_version TEXT NOT NULL DEFAULT '');
+        CREATE TABLE person_insights (id TEXT PRIMARY KEY, person_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
+          recording_id INTEGER, start_ms INTEGER, end_ms INTEGER, occurred_at REAL, edited_by_user INTEGER NOT NULL DEFAULT 0,
+          model_version TEXT NOT NULL DEFAULT '', stale INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE jobs_and_audits (id TEXT PRIMARY KEY, kind TEXT NOT NULL, input_fingerprint TEXT, model_version TEXT,
+          rule_version TEXT, progress REAL, failure TEXT, rejected_pairs TEXT, payload TEXT, created_at REAL NOT NULL);
+        INSERT INTO persons(id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at)
+          VALUES('\(primary.uuidString)','老王',0,0,'confirmed',0,'',1000,2000);
+        INSERT INTO jobs_and_audits(id,kind,payload,created_at) VALUES('old-log','merge_log',
+          '{"primary":"\(primary.uuidString)","secondary":"\(secondary.uuidString)","secondaryFields":{"displayName":"旧人","strangerIndex":1,"colorIndex":1,"status":"pending","isMe":false,"note":"","createdAt":1000,"lastMetAt":null},"samples":[],"utterances":[],"insights":[]}', 1001);
+        PRAGMA user_version = 1;
+        """
+        guard sqlite3_exec(handle, schema, nil, nil, nil) == SQLITE_OK else { throw NSError(domain: "v1", code: 2) }
+        return folder
+    }
+
+    func testV1MigrationAddsAvatarKeyAndKeepsLegacyMergeLog() throws {
+        let folder = try makeV1Library()
+        let db = try PeopleDB(folder: folder)
+        XCTAssertEqual(PeopleDB.schemaVersion, 2)
+        let persons = try db.listPersons()
+        XCTAssertEqual(persons.count, 1)
+        XCTAssertEqual(persons[0].displayName, "老王")
+        XCTAssertEqual(persons[0].avatarKey, "")
+        // 用新的连接读 user_version，确认迁移真的落盘。
+        var handle: OpaquePointer?
+        sqlite3_open(folder.appendingPathComponent("people.sqlite").path, &handle)
+        defer { if let handle { sqlite3_close(handle) } }
+        var stmt: OpaquePointer?
+        sqlite3_prepare_v2(handle, "PRAGMA user_version;", -1, &stmt, nil)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(stmt, 0), 2)
+        sqlite3_finalize(stmt)
+        // 旧格式 merge_log 缺新字段也能解码。
+        XCTAssertEqual(try db.pendingMergeLogs().count, 1)
+    }
+
+    func testMergePromotesSamplesAndUndoRestoresEverything() throws {
+        let db = try openDB()
+        let older = Date(timeIntervalSince1970: 1_000)
+        let newer = Date(timeIntervalSince1970: 2_000)
+        let primary = try db.createPerson(displayName: "主卡", status: .confirmed)
+        let secondary = try db.createPerson(displayName: "", status: .pending)
+        try db.setLastMet(id: primary.id, older)
+        try db.setLastMet(id: secondary.id, newer)
+        let sample = VoiceSample(id: UUID(), personID: secondary.id, sourceKind: .recordingSpan, recordingID: 7,
+                                 startMs: 0, endMs: 4000, managedFile: nil, channel: .nearField,
+                                 confirmed: false, modelVersion: "cam++", contentHash: "merge-sample")
+        try db.addSample(sample, embedding: [1, 0, 0])
+
+        let log = try db.mergePersons(primary: primary.id, secondary: secondary.id)
+        XCTAssertNil(try db.person(id: secondary.id))
+        XCTAssertEqual(try db.listSamples(personID: primary.id).first?.confirmed, true)
+        XCTAssertEqual(try db.person(id: primary.id)?.lastMetAt, newer)
+
+        try db.undoMerge(logID: log)
+        XCTAssertNotNil(try db.person(id: secondary.id))
+        XCTAssertEqual(try db.listSamples(personID: secondary.id).first?.confirmed, false)
+        XCTAssertEqual(try db.person(id: primary.id)?.lastMetAt, older)
+        XCTAssertTrue(try db.pendingMergeLogs().isEmpty)
+    }
+
+    func testPersonIDPrefersManualAttribution() throws {
+        let db = try openDB()
+        let auto = try db.createPerson(displayName: "", status: .pending)
+        let manual = try db.createPerson(displayName: "老朋友", status: .confirmed)
+        let u1 = Utterance(id: UUID(), recordingID: 42, audioFingerprint: "f", startMs: 0, endMs: 1000,
+                           localSpeaker: 3, overlap: false, personID: auto.id, source: "auto", score: 0.6, modelVersion: "v1")
+        let u2 = Utterance(id: UUID(), recordingID: 42, audioFingerprint: "f", startMs: 1000, endMs: 2000,
+                           localSpeaker: 3, overlap: false, personID: manual.id, source: "manual", score: 1, modelVersion: "v1")
+        try db.replaceUtterances(recordingID: 42, [u1, u2])
+        XCTAssertEqual(try db.personID(recordingID: 42, localSpeaker: 3), manual.id)
+        XCTAssertNil(try db.personID(recordingID: 42, localSpeaker: 9))
+    }
 }

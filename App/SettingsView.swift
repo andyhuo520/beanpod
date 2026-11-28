@@ -471,6 +471,20 @@ private struct ModelsPane: View {
                      ? "分人、认声纹都在这台 Mac 上跑，声音不会上传。"
                      : "下载后，「人物」才能自动认出老朋友、按人整理谁说过什么。")
                     .font(.callout).foregroundStyle(store.speakerModelsReady ? Color.secondary : Theme.amber)
+                if store.speakerModelsReady {
+                    HStack(spacing: 8) {
+                        Image(systemName: store.vadModelReady ? "checkmark.circle.fill" : "waveform.path.ecg")
+                            .foregroundStyle(store.vadModelReady ? Theme.ok : Theme.accent)
+                        Text(store.vadModelReady ? "语音降噪模型已就绪" : "补充下载语音降噪模型（约 1.8 MB）")
+                            .font(.callout)
+                        if !store.vadModelReady {
+                            Button("下载") { store.downloadSileroVAD() }
+                                .disabled(store.vadJob != nil)
+                        }
+                    }
+                    Text("缺它也能分人；装上后嘈杂、过轻、不可辨的片段会被先滤掉。")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
             }
 
             ModelCard(icon: "doc.text", title: String(localized: "整理：写纪要、回答提问"), ok: store.analysisAvailable, status: store.analysisAvailable ? String(localized: "已就绪") : String(localized: "还没选模型")) {

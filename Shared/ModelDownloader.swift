@@ -12,6 +12,8 @@ nonisolated struct ModelFile: Sendable {
     /// 兜底直链。HuggingFace/镜像/魔搭都下不来（比如魔搭上没有 `csukuangfj/*`）时按顺序回退，
     /// 仍沿用同一条 `DownloadJob` 的断点续传、超时切源与 SHA‑256 校验。
     var fallbackURLs: [URL] = []
+    /// 限制允许的下载源（Silero VAD 只允许 HuggingFace 与 hf-mirror.com，禁止 GitHub Release）。
+    var allowedSources: Set<ModelSource>? = nil
 }
 
 /// 下载源。HuggingFace 在国内常常很慢或连不上，所以带两个国内镜像；三处的文件一样，靠 SHA‑256 保证。
@@ -97,7 +99,9 @@ final class DownloadJob {
 
             // 轮流试下载源：一个源连不上、出错、或慢到不像话，就换下一个，从已经下到的地方接着下；
             // 三个仓库源都试过再挂直链兜底。
-            var order = ModelSource.allCases
+            let allowed: Set<ModelSource> = f.allowedSources ?? Set(ModelSource.allCases)
+            var order = ModelSource.allCases.filter { allowed.contains($0) }
+            if order.isEmpty { order = [.huggingface, .hfMirror] }
             if let i = order.firstIndex(of: source) { order = Array(order[i...] + order[..<i]) }
             let candidates = order.map { $0.url(f) } + f.fallbackURLs
             var tries = 0

@@ -25,13 +25,65 @@ nonisolated struct StrangerCandidate: Sendable {
 nonisolated enum StrangerClips {
     static let maxCount = 3
 
-    /// 从一个人的各段发言里挑代表段：按时长降序取前 `max` 段。
+    /// 代表原声的候选：必须带可懂度与声学质量，0 字噪声段不得入选。
+    struct Candidate: Sendable {
+        var start: TimeInterval
+        var end: TimeInterval
+        var vector: [Float]
+        var effectiveChars: Int
+        var quality: Double
+    }
+
+    /// 精选：≥4 字、4–12 秒、质量分高的优先；没有合格段时宁可返回空数组。
+    static func representative(_ items: [Candidate], limit: Int = maxCount) -> [StrangerCandidate.Clip] {
+        items.filter { $0.effectiveChars >= 4 && $0.end - $0.start >= 4 && $0.end - $0.start <= 12 }
+            .sorted {
+                if $0.quality != $1.quality { return $0.quality > $1.quality }
+                return ($0.end - $0.start) > ($1.end - $1.start)
+            }
+            .prefix(max(limit, 0))
+            .map { StrangerCandidate.Clip(startMs: Int($0.start * 1000), endMs: Int($0.end * 1000), vector: $0.vector) }
+    }
+
+    /// 旧调用方（只有时间与向量）：按历史口径取最长几段，保持既有行为不变。
     static func representative(_ items: [(start: TimeInterval, end: TimeInterval, vector: [Float])], limit: Int = maxCount) -> [StrangerCandidate.Clip] {
         items.map { StrangerCandidate.Clip(startMs: Int($0.start * 1000), endMs: Int($0.end * 1000), vector: $0.vector) }
             .filter { $0.seconds > 0 }
             .sorted { $0.seconds > $1.seconds || ($0.seconds == $1.seconds && $0.startMs < $1.startMs) }
             .prefix(max(limit, 0))
             .map { $0 }
+    }
+}
+
+// MARK: - ASR 可懂度回筛
+
+nonisolated enum SpeechIntelligibility {
+    private static let fillers: Set<Character> = ["啊", "嗯", "呃", "哦", "唉", "哎", "嘿", "噢", "额", "哈", "呵"]
+
+    /// 去掉标点、空白、单字语气词，以及同一字连读三次以上的幻觉，只留有效字词。
+    static func effectiveText(_ text: String) -> String {
+        let cleaned = text.filter { !$0.isPunctuation && !$0.isWhitespace && !fillers.contains($0) }
+        var out: [Character] = []
+        var last: Character?
+        var run = 0
+        for c in cleaned {
+            if c == last { run += 1 } else { last = c; run = 1 }
+            if run <= 2 { out.append(c) }
+        }
+        return String(out)
+    }
+
+    static func effectiveCharCount(_ text: String) -> Int { effectiveText(text).count }
+
+    struct Stats: Sendable {
+        var effectiveSeconds: Double = 0
+        var totalSeconds: Double = 0
+        var effectiveChars: Int = 0
+        /// 建卡门槛：有效转写 ≥30 秒、有效占比 ≥0.35、整体有效字速 ≥1.8 字/秒。
+        var qualifies: Bool {
+            effectiveSeconds >= 30 && effectiveSeconds / max(totalSeconds, 1e-3) >= 0.35
+                && Double(effectiveChars) / max(effectiveSeconds, 1e-3) >= 1.8
+        }
     }
 }
 

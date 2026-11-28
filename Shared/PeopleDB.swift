@@ -25,7 +25,7 @@ nonisolated final class PeopleDB {
         }
     }
 
-    static let schemaVersion = 1
+    static let schemaVersion = 2
 
     /// 头像颜色按 UUID 稳定映射（跨天、改名、重启不变），不随机。
     nonisolated static func colorIndex(for id: UUID) -> Int {
@@ -88,8 +88,14 @@ nonisolated final class PeopleDB {
 
         if version < 1 {
             try transaction {
-                try exec(schemaSQL)
+                try exec(schemaSQL)   // 新库直接建 v2 表（含 avatar_key）
                 try exec("PRAGMA user_version = \(Self.schemaVersion);")
+            }
+        } else if version == 1 {
+            // v1 → v2：同一事务内加列并升版本号，中途失败整体回滚，旧人物与 merge_log 一律不动。
+            try transaction {
+                try exec("ALTER TABLE persons ADD COLUMN avatar_key TEXT NOT NULL DEFAULT '';")
+                try exec("PRAGMA user_version = 2;")
             }
         }
     }
@@ -105,7 +111,8 @@ nonisolated final class PeopleDB {
           is_me INTEGER NOT NULL DEFAULT 0,
           note TEXT NOT NULL DEFAULT '',
           created_at REAL NOT NULL,
-          last_met_at REAL
+          last_met_at REAL,
+          avatar_key TEXT NOT NULL DEFAULT ''
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_persons_stranger ON persons(stranger_index);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_persons_me ON persons(is_me) WHERE is_me = 1;
@@ -269,17 +276,17 @@ nonisolated final class PeopleDB {
         bind(stmt, 7, note)
         sqlite3_bind_double(stmt, 8, Date.now.timeIntervalSince1970)
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw Error.sql(String(cString: sqlite3_errmsg(db))) }
-        return Person(id: id, displayName: displayName, strangerIndex: idx, colorIndex: color, status: status, isMe: isMe, note: note, createdAt: .now, lastMetAt: nil)
+        return Person(id: id, displayName: displayName, strangerIndex: idx, colorIndex: color, status: status, isMe: isMe, note: note, createdAt: .now, lastMetAt: nil, avatarKey: "")
     }
 
     func listPersons(status: PersonStatus? = nil) throws -> [Person] {
         let whereSQL = status == nil ? "" : " WHERE status=?"
-        return try queryPersons("SELECT id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at FROM persons\(whereSQL) ORDER BY stranger_index;",
+        return try queryPersons("SELECT id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at,avatar_key FROM persons\(whereSQL) ORDER BY stranger_index;",
                                 args: [status?.rawValue])
     }
 
     func person(id: UUID) throws -> Person? {
-        try queryPersons("SELECT id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at FROM persons WHERE id=?;",
+        try queryPersons("SELECT id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at,avatar_key FROM persons WHERE id=?;",
                          args: [id.uuidString]).first
     }
 
@@ -304,6 +311,27 @@ nonisolated final class PeopleDB {
 
     func setPersonColor(id: UUID, _ colorIndex: Int) throws {
         try update("UPDATE persons SET color_index=? WHERE id=?;", args: [String(colorIndex), id.uuidString])
+    }
+
+    /// 头像键/暖色板一起写，Phase 3 的头像选择器走这里。
+    func setPersonAppearance(id: UUID, avatarKey: String, colorIndex: Int? = nil) throws {
+        if let colorIndex {
+            try update("UPDATE persons SET avatar_key=?, color_index=? WHERE id=?;",
+                       args: [avatarKey, String(colorIndex), id.uuidString])
+        } else {
+            try update("UPDATE persons SET avatar_key=? WHERE id=?;", args: [avatarKey, id.uuidString])
+        }
+    }
+
+    /// 这条录音里这位本地说话人对应的人物：人工归属优先，其次自动归属。
+    func personID(recordingID: UInt32, localSpeaker: Int) throws -> UUID? {
+        let stmt = try prepare(
+            "SELECT person_id FROM utterances WHERE recording_id=? AND local_speaker=? AND person_id IS NOT NULL " +
+            "ORDER BY CASE WHEN source='manual' THEN 0 ELSE 1 END, start_ms LIMIT 1;",
+            [String(recordingID), String(localSpeaker)])
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, let id = UUID(uuidString: text(stmt, 0)) else { return nil }
+        return id
     }
 
     func setLastMet(id: UUID, _ date: Date?) throws {
@@ -347,7 +375,8 @@ nonisolated final class PeopleDB {
                 isMe: sqlite3_column_int(stmt, 5) != 0,
                 note: text(stmt, 6),
                 createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7)),
-                lastMetAt: lastMet))
+                lastMetAt: lastMet,
+                avatarKey: sqlite3_column_type(stmt, 9) == SQLITE_NULL ? "" : text(stmt, 9)))
         }
         return out
     }
@@ -731,6 +760,8 @@ nonisolated final class PeopleDB {
             var note: String
             var createdAt: TimeInterval
             var lastMetAt: TimeInterval?
+            /// 可选：旧 v1 merge_log 没有这个键，解码自动为 nil，保持兼容。
+            var avatarKey: String? = nil
         }
         var primary: UUID
         var secondary: UUID
@@ -738,6 +769,12 @@ nonisolated final class PeopleDB {
         var samples: [UUID]
         var utterances: [UUID]
         var insights: [UUID]
+        /// 这次合并把哪些次要样本升格为已确认；旧日志缺省 nil。
+        var promotedSampleIDs: [UUID]? = nil
+        var primaryOldLastMetAt: TimeInterval? = nil
+        /// 可选以兼容旧 merge_log：缺省时不做回滚。
+        var primaryHadLastMetAt: Bool? = nil
+        var primaryOldAvatarKey: String? = nil
     }
 
     private func personIDs(_ sql: String, _ args: [String?] = []) throws -> [UUID] {
@@ -771,7 +808,7 @@ nonisolated final class PeopleDB {
     private func insertPersonSnapshot(id: UUID, s: MergeSnapshot.PersonFields) throws {
         guard let db else { throw Error.openFailed("not open") }
         var stmt: OpaquePointer?
-        let sql = "INSERT INTO persons(id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at) VALUES(?,?,?,?,?,?,?,?,?);"
+        let sql = "INSERT INTO persons(id,display_name,stranger_index,color_index,status,is_me,note,created_at,last_met_at,avatar_key) VALUES(?,?,?,?,?,?,?,?,?,?);"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw Error.sql(String(cString: sqlite3_errmsg(db))) }
         defer { sqlite3_finalize(stmt) }
         bind(stmt, 1, id.uuidString)
@@ -783,6 +820,7 @@ nonisolated final class PeopleDB {
         bind(stmt, 7, s.note)
         sqlite3_bind_double(stmt, 8, s.createdAt)
         if let lm = s.lastMetAt { sqlite3_bind_double(stmt, 9, lm) } else { sqlite3_bind_null(stmt, 9) }
+        bind(stmt, 10, s.avatarKey ?? "")
         guard sqlite3_step(stmt) == SQLITE_DONE else { throw Error.sql(String(cString: sqlite3_errmsg(db))) }
     }
 
@@ -790,8 +828,10 @@ nonisolated final class PeopleDB {
     @discardableResult
     func mergePersons(primary: UUID, secondary: UUID) throws -> String {
         guard primary != secondary else { throw Error.sql("不能合并同一个人") }
-        guard let sec = try person(id: secondary) else { throw Error.sql("要合并的人物不存在") }
+        guard let sec = try person(id: secondary), let primaryPerson = try person(id: primary) else { throw Error.sql("要合并的人物不存在") }
         let samples = try personIDs("SELECT id FROM voice_samples WHERE person_id=?;", [secondary.uuidString])
+        let promoted = primaryPerson.status == .confirmed
+            ? try personIDs("SELECT id FROM voice_samples WHERE person_id=? AND confirmed=0;", [secondary.uuidString]) : []
         let utterances = try personIDs("SELECT id FROM utterances WHERE person_id=?;", [secondary.uuidString])
         let insights = try personIDs("SELECT id FROM person_insights WHERE person_id=?;", [secondary.uuidString])
         let logID = UUID().uuidString
@@ -799,11 +839,23 @@ nonisolated final class PeopleDB {
             primary: primary, secondary: secondary,
             secondaryFields: .init(displayName: sec.displayName, strangerIndex: sec.strangerIndex, colorIndex: sec.colorIndex,
                                    status: sec.status.rawValue, isMe: sec.isMe, note: sec.note,
-                                   createdAt: sec.createdAt.timeIntervalSince1970, lastMetAt: sec.lastMetAt?.timeIntervalSince1970),
-            samples: samples, utterances: utterances, insights: insights)
+                                   createdAt: sec.createdAt.timeIntervalSince1970, lastMetAt: sec.lastMetAt?.timeIntervalSince1970,
+                                   avatarKey: sec.avatarKey),
+            samples: samples, utterances: utterances, insights: insights,
+            promotedSampleIDs: promoted,
+            primaryOldLastMetAt: primaryPerson.lastMetAt?.timeIntervalSince1970,
+            primaryHadLastMetAt: primaryPerson.lastMetAt != nil,
+            primaryOldAvatarKey: primaryPerson.avatarKey)
         let payload = String(data: try JSONEncoder().encode(snap), encoding: .utf8)
         try transaction {
             try update("UPDATE voice_samples SET person_id=? WHERE person_id=?;", args: [primary.uuidString, secondary.uuidString])
+            // 并入已确认主卡：次卡已核实的样本升格为已确认，主卡的「上次见面」取两者较新的时间。
+            if primaryPerson.status == .confirmed {
+                try update("UPDATE voice_samples SET confirmed=1 WHERE person_id=?;", args: [primary.uuidString])
+                if let newer = [primaryPerson.lastMetAt, sec.lastMetAt].compactMap({ $0 }).max() {
+                    try update("UPDATE persons SET last_met_at=? WHERE id=?;", args: [String(newer.timeIntervalSince1970), primary.uuidString])
+                }
+            }
             try update("UPDATE utterances SET person_id=? WHERE person_id=?;", args: [primary.uuidString, secondary.uuidString])
             try update("UPDATE person_insights SET person_id=? WHERE person_id=?;", args: [primary.uuidString, secondary.uuidString])
             try update("DELETE FROM persons WHERE id=?;", args: [secondary.uuidString])
@@ -824,6 +876,18 @@ nonisolated final class PeopleDB {
             for id in snap.samples { try update("UPDATE voice_samples SET person_id=? WHERE id=? AND person_id=?;", args: [snap.secondary.uuidString, id.uuidString, snap.primary.uuidString]) }
             for id in snap.utterances { try update("UPDATE utterances SET person_id=? WHERE id=? AND person_id=?;", args: [snap.secondary.uuidString, id.uuidString, snap.primary.uuidString]) }
             for id in snap.insights { try update("UPDATE person_insights SET person_id=? WHERE id=? AND person_id=?;", args: [snap.secondary.uuidString, id.uuidString, snap.primary.uuidString]) }
+            // 精确回滚这次合并做的样本升格与主卡字段变更。旧日志没有这些字段就跳过。
+            for id in snap.promotedSampleIDs ?? [] {
+                try update("UPDATE voice_samples SET confirmed=0 WHERE id=? AND person_id=?;", args: [id.uuidString, snap.secondary.uuidString])
+            }
+            if let lm = snap.primaryOldLastMetAt {
+                try update("UPDATE persons SET last_met_at=? WHERE id=?;", args: [String(lm), snap.primary.uuidString])
+            } else if snap.primaryHadLastMetAt == true {
+                try update("UPDATE persons SET last_met_at=NULL WHERE id=?;", args: [snap.primary.uuidString])
+            }
+            if let key = snap.primaryOldAvatarKey {
+                try update("UPDATE persons SET avatar_key=? WHERE id=?;", args: [key, snap.primary.uuidString])
+            }
             try update("DELETE FROM jobs_and_audits WHERE id=?;", args: [logID])
         }
     }

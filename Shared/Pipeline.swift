@@ -22,6 +22,7 @@ extension BeanStore {
         localLLMReady = QwenASR.locateServer(custom: settings.llamaServerPath) != nil && LocalLLM.modelURL != nil
         #if os(macOS)
         speakerModelsReady = SpeakerEngine.hasSegmentationModel() && SpeakerEngine.hasEmbeddingModel()
+        vadModelReady = FileManager.default.fileExists(atPath: SpeakerEngine.modelFile(SpeakerModels.sileroVAD.name).path)
         #endif
     }
 
@@ -976,6 +977,8 @@ extension BeanStore {
     nonisolated static func hasSpeech(_ samples: [Float]) -> Bool {
         let frame = 320, count = samples.count / frame
         guard count >= 10 else { return false }
+        // ≥1 秒的片段先过纯声学门控；短片段仍用下面的能量比例，避免误杀单字回答。
+        if samples.count >= 16_000, !SpeechQuality.passes(samples, gate: .asr) { return false }
         var energy = [Float](repeating: 0, count: count)
         for i in 0..<count {
             var e: Float = 0
@@ -1429,6 +1432,21 @@ extension BeanStore {
         speakerJob = job
         job.start()
     }
+
+    /// 只补 1.8 MB 的 Silero VAD；已有两件套的用户不需要重下 34 MB。
+    func downloadSileroVAD() {
+        if vadJob != nil { return }
+        guard !vadModelReady else { return }
+        let job = DownloadJob(files: [SpeakerModels.sileroVAD], folder: SpeakerEngine.modelFolder)
+        job.onFinish = { [weak self] ok in
+            guard let self else { return }
+            self.vadJob = nil
+            self.refreshASRAvailability()
+            if ok { self.addLog("语音降噪模型（Silero VAD）下载好了") }
+        }
+        vadJob = job
+        job.start()
+    }
     #endif
 
     /// 上次没下完的（模型文件夹里有 .part），打开设置时显示成「已暂停」，点继续就接着下。
@@ -1451,6 +1469,10 @@ extension BeanStore {
         if speakerJob == nil, let j = paused(SpeakerModels.defaults, SpeakerEngine.modelFolder) {
             j.onFinish = { [weak self] _ in self?.speakerJob = nil; self?.refreshASRAvailability() }
             speakerJob = j
+        }
+        if vadJob == nil, let j = paused([SpeakerModels.sileroVAD], SpeakerEngine.modelFolder) {
+            j.onFinish = { [weak self] _ in self?.vadJob = nil; self?.refreshASRAvailability() }
+            vadJob = j
         }
         #endif
     }

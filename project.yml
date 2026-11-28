@@ -87,6 +87,7 @@ targets:
       - App/SpeakerEngine.swift
       # SpeakerEngine 分窗后靠它跨窗重连说话人
       - Shared/SpeakerMatching.swift
+      - Shared/SpeechQuality.swift
       - tools/speaker-lab
     dependencies:
       - package: sherpa-onnx
@@ -108,6 +109,7 @@ targets:
       - Shared/PeopleDB.swift
       - Shared/SpeakerMatching.swift
       - Shared/SpeakerRules.swift
+      - Shared/SpeechQuality.swift
       - Tests/PeopleDBTests
     settings:
       base:

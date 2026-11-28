@@ -81,6 +81,8 @@ extension BeanStore {
                     speakers[idx] = p.displayName
                 } else if p.status == .pending {
                     speakers[idx] = String(localized: "未记名 \(p.strangerLabel)")
+                } else if p.status == .ignored {
+                    speakers[idx] = String(localized: "说话人 \(idx + 1)")
                 }
             }
             if speakers != rec.speakers { recordings[i].speakers = speakers; changed = true }
@@ -95,7 +97,7 @@ extension BeanStore {
         do {
             let person = try db.createPerson(displayName: name, status: status, isMe: isMe)
             people.append(person)
-            if isMe { people = people.map { Person(id: $0.id, displayName: $0.displayName, strangerIndex: $0.strangerIndex, colorIndex: $0.colorIndex, status: $0.status, isMe: $0.id == person.id, note: $0.note, createdAt: $0.createdAt, lastMetAt: $0.lastMetAt) } }
+            if isMe { people = people.map { Person(id: $0.id, displayName: $0.displayName, strangerIndex: $0.strangerIndex, colorIndex: $0.colorIndex, status: $0.status, isMe: $0.id == person.id, note: $0.note, createdAt: $0.createdAt, lastMetAt: $0.lastMetAt, avatarKey: $0.avatarKey) } }
             return person.id
         } catch {
             addLog("新建人物失败：\(error.localizedDescription)")
@@ -123,7 +125,7 @@ extension BeanStore {
         guard let db = peopleDB else { return }
         do {
             try db.setMe(id: personID)
-            people = people.map { Person(id: $0.id, displayName: $0.displayName, strangerIndex: $0.strangerIndex, colorIndex: $0.colorIndex, status: $0.status, isMe: $0.id == personID, note: $0.note, createdAt: $0.createdAt, lastMetAt: $0.lastMetAt) }
+            people = people.map { Person(id: $0.id, displayName: $0.displayName, strangerIndex: $0.strangerIndex, colorIndex: $0.colorIndex, status: $0.status, isMe: $0.id == personID, note: $0.note, createdAt: $0.createdAt, lastMetAt: $0.lastMetAt, avatarKey: $0.avatarKey) }
             syncPeopleToLibrary()
             peopleRevision += 1
         } catch {

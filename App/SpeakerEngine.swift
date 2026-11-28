@@ -50,6 +50,7 @@ actor SpeakerEngine {
     private var diarizerEmbModel: URL?
     private var extractor: SherpaOnnxSpeakerEmbeddingExtractorWrapper?
     private var extractorModel: URL?
+    private var vad: SherpaOnnxVoiceActivityDetectorWrapper?
 
     // MARK: - 就绪状态
 
@@ -66,13 +67,78 @@ actor SpeakerEngine {
         FileManager.default.fileExists(atPath: modelFile(name).path)
     }
 
-    /// 释放缓存的 C 引擎，重跑实验或切换模型前调用。
+    /// Silero VAD 是可选补充件：没有它不阻断旧两件套用户分人。
+    nonisolated static func hasVADModel() -> Bool {
+        FileManager.default.fileExists(atPath: modelFile("silero_vad.onnx").path)
+    }
+
+    /// 释放缓存的 C 引擎，重跑实验或切换模型前调用（含 VAD 句柄）。
     func reset() {
         diarizer = nil
         extractor = nil
+        vad = nil
         diarizerSegModel = nil
         diarizerEmbModel = nil
         extractorModel = nil
+    }
+
+    private func ensureVAD() -> SherpaOnnxVoiceActivityDetectorWrapper? {
+        if let vad { return vad }
+        let url = Self.modelFile("silero_vad.onnx")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        var cfg = sherpaOnnxVadModelConfig(
+            sileroVad: sherpaOnnxSileroVadModelConfig(
+                model: url.path, threshold: 0.50, minSilenceDuration: 0.35,
+                minSpeechDuration: 0.40, windowSize: 512, maxSpeechDuration: 30.0),
+            sampleRate: 16000, numThreads: 1)
+        let wrapper = SherpaOnnxVoiceActivityDetectorWrapper(config: &cfg, buffer_size_in_seconds: 30.0)
+        vad = wrapper
+        return wrapper
+    }
+
+    /// 对一段 16 kHz 单声道采样做 VAD，返回带 0.15 秒保护的首尾语音区间（相对这段采样）。
+    func detectSpeechRegions(_ samples: [Float], padSeconds: Double = 0.15) -> [Range<Int>] {
+        guard let vad = ensureVAD() else { return [] }
+        vad.reset()
+        var regions: [Range<Int>] = []
+        func drain() {
+            while !vad.isEmpty() {
+                let seg = vad.front()
+                if vad.isSpeechDetected() {
+                    let pad = Int(padSeconds * 16000)
+                    regions.append(max(0, seg.start - pad)..<min(samples.count, seg.start + seg.n + pad))
+                }
+                vad.pop()
+            }
+        }
+        let chunk = 512
+        for start in stride(from: 0, to: samples.count, by: chunk) {
+            vad.acceptWaveform(samples: Array(samples[start..<min(start + chunk, samples.count)]))
+            drain()
+        }
+        vad.flush()
+        drain()
+        // 重叠/相邻的区间合并，避免同一句话被切成多段。
+        return regions.sorted { $0.lowerBound < $1.lowerBound }.reduce(into: []) { out, r in
+            if let last = out.last, r.lowerBound <= last.upperBound {
+                out[out.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+            } else { out.append(r) }
+        }
+    }
+
+    /// 把非语音采样置零，保留绝对时间轴（数组长度与下标不变），再送 Pyannote 分割。
+    nonisolated static func masking(_ samples: [Float], to regions: [Range<Int>]) -> [Float] {
+        guard !regions.isEmpty else { return [Float](repeating: 0, count: samples.count) }
+        var out = samples
+        var cursor = 0
+        for r in regions where r.upperBound > cursor {
+            if r.lowerBound > cursor {
+                for i in cursor..<min(r.lowerBound, out.count) { out[i] = 0 }
+            }
+            cursor = max(cursor, r.upperBound)
+        }
+        if cursor < out.count { for i in cursor..<out.count { out[i] = 0 } }
+        return out
     }
 
     // MARK: - 音频读取
@@ -132,9 +198,18 @@ actor SpeakerEngine {
         let d = ensureDiarizer(segmentation: segURL, embedding: embURL, numClusters: numClusters, threshold: threshold, numThreads: numThreads)
         guard let d else { return [] }
 
+        // 有 VAD 时先把非语音采样置零（时间轴不变），整窗无语音直接跳过 Pyannote 推理。
+        let fed: [Float]
+        if Self.hasVADModel() {
+            let regions = detectSpeechRegions(samples)
+            guard !regions.isEmpty else { return [] }
+            fed = Self.masking(samples, to: regions)
+        } else {
+            fed = samples
+        }
         // 长录音：分窗推理，内存只跟窗口大小有关，不跟整条录音走。先按长度选路线，不一整遍跑完再丢
-        if samples.count > Int(Self.windowSeconds * 16000) + 1600 { return diarizeWindowed(samples: samples, diarizer: d) }
-        return Self.markOverlaps(d.process(samples: samples).map { DiarizedSegment(start: Double($0.start), end: Double($0.end), speaker: $0.speaker) })
+        if fed.count > Int(Self.windowSeconds * 16000) + 1600 { return diarizeWindowed(samples: fed, diarizer: d) }
+        return Self.markOverlaps(d.process(samples: fed).map { DiarizedSegment(start: Double($0.start), end: Double($0.end), speaker: $0.speaker) })
     }
 
     /// 分窗参数：每窗 5 分钟，相邻窗重叠 15 秒（单窗约 19 MB Float32）。
@@ -210,13 +285,25 @@ actor SpeakerEngine {
             guard let channel = sampleBuffer.floatChannelData else { break }
             let samples = Array(UnsafeBufferPointer(start: channel[0], count: Int(sampleBuffer.frameLength)))
             let t0 = Double(start) / 16000
+            // 无语音整窗跳过；有语音窗把非语音采样置零，保持数组下标即绝对时间的一部分。
+            let fed: [Float]
+            if Self.hasVADModel() {
+                let regions = detectSpeechRegions(samples)
+                if regions.isEmpty {
+                    start += Int64(stepFrames); index += 1
+                    continue
+                }
+                fed = Self.masking(samples, to: regions)
+            } else {
+                fed = samples
+            }
             // d.process 返回窗内 0-based 时间；提声纹必须传相对分段，只有 WindowLinker 用绝对时间。
-            let relative = d.process(samples: samples).map {
+            let relative = d.process(samples: fed).map {
                 DiarizedSegment(start: Double($0.start), end: Double($0.end), speaker: $0.speaker)
             }
             let relativeTurns = relative.map { WindowLinker.Turn(start: $0.start, end: $0.end, speaker: $0.speaker) }
             var sums: [Int: [Float]] = [:]
-            for e in embeddings(for: samples, segments: relative) {
+            for e in embeddings(for: fed, segments: relative) {
                 var s = sums[e.speaker] ?? [Float](repeating: 0, count: e.vector.count)
                 for i in 0..<min(s.count, e.vector.count) { s[i] += e.vector[i] }
                 sums[e.speaker] = s
@@ -246,7 +333,8 @@ actor SpeakerEngine {
                     pyannote: sherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig(model: segmentation.path),
                     numThreads: numThreads),
                 embedding: sherpaOnnxSpeakerEmbeddingExtractorConfig(model: embedding.path, numThreads: numThreads),
-                clustering: sherpaOnnxFastClusteringConfig(numClusters: numClusters, threshold: threshold))
+                clustering: sherpaOnnxFastClusteringConfig(numClusters: numClusters, threshold: threshold),
+                minDurationOn: 0.6, minDurationOff: 0.5)
             diarizer.setConfig(config: &cfg)
             return diarizer
         }
@@ -301,6 +389,8 @@ actor SpeakerEngine {
             guard hi - lo > rate / 4 else { continue }
             let piece = Array(samples[lo..<hi])
             guard Self.rms(piece) > minRMS else { continue }
+            // 第二关声学门控：≥1 秒的片段先过 .asr 档，纯噪声/极低音量不给建卡也不做匹配。
+            if piece.count >= 16_000, !SpeechQuality.passes(piece, gate: .asr) { continue }
             let stream = ex.createStream()
             stream.acceptWaveform(samples: piece, sampleRate: rate)
             stream.inputFinished()
