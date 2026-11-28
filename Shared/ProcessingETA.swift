@@ -39,11 +39,17 @@ extension BeanStore {
         let now = Date.now
         for (id, new) in stages {
             let prev = old[id]
-            // 首次设阶段、kind 改变、或同一阶段百分比真正前进才重置两项计时。
-            guard StageTiming.shouldResetClock(oldKind: prev?.kind, oldProgress: prev?.progressValue,
-                                               newKind: new.kind, newProgress: new.progressValue) else { continue }
-            if let prev, let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
-            stageSince[id] = now
+            let kindChanged = StageTiming.isNewStage(oldKind: prev?.kind, newKind: new.kind)
+            if kindChanged {
+                // 阶段切换：上一阶段按完整经过时间学习一次，再重置阶段开始时间。
+                if let prev, let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
+                stageSince[id] = now
+            } else if StageTiming.shouldRefreshWaitClock(oldKind: prev?.kind, oldProgress: prev?.progressValue,
+                                                         newKind: new.kind, newProgress: new.progressValue) {
+                // 同阶段只有进度真正前移才刷新等待时钟；stageSince 与 learn 都不动。
+            } else {
+                continue
+            }
             stageProgressAt[id] = now
         }
         for (id, prev) in old where stages[id] == nil {

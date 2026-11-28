@@ -129,10 +129,14 @@ nonisolated enum WindowProgress {
 }
 
 nonisolated enum StageTiming {
-    /// 首次设阶段、或阶段 kind 改变时必须重置计时，即使前后百分比都是 nil。
-    /// 同一阶段内只有百分比真正前进才刷新；相同值/倒退值不延后等待提示。
-    static func shouldResetClock(oldKind: Int?, oldProgress: Double?, newKind: Int, newProgress: Double?) -> Bool {
-        guard let oldKind, oldKind == newKind else { return true }
+    /// 首次设阶段或阶段 kind 改变：重建阶段开始时间，并对上一阶段做一次完整耗时学习。
+    static func isNewStage(oldKind: Int?, newKind: Int) -> Bool {
+        oldKind == nil || oldKind != newKind
+    }
+
+    /// 等待时钟：新阶段必须初始化；同阶段只有百分比真正前进才刷新，重复/倒退不刷新。
+    static func shouldRefreshWaitClock(oldKind: Int?, oldProgress: Double?, newKind: Int, newProgress: Double?) -> Bool {
+        if isNewStage(oldKind: oldKind, newKind: newKind) { return true }
         guard let oldProgress, let newProgress else { return false }
         return newProgress > oldProgress
     }
