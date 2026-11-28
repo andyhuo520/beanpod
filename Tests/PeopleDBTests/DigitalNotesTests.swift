@@ -56,6 +56,54 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertNil(NoteTimestamp.first("没有时间戳的原话"))
     }
 
+    func testTodoMergeKeepsLegacyObjectsAndDuplicateNames() {
+        let a = Todo(text: "同一件事", done: true)
+        let b = Todo(text: "同一件事", done: false)
+        let kept = TodoMerge.keepingLegacy([a, b], appending: ["新待办"])
+        XCTAssertEqual(kept.count, 2)
+        XCTAssertEqual(kept[0].id, a.id)
+        XCTAssertEqual(kept[1].id, b.id)
+        XCTAssertEqual(kept.map(\.done), [true, false])
+        let fresh = TodoMerge.keepingLegacy([], appending: ["新待办"])
+        XCTAssertEqual(fresh.map(\.text), ["新待办"])
+    }
+
+    func testAnalysisInputKeepsPerSegmentTimestamps() async throws {
+        let segments = [Segment(start: 5, text: "第一句"), Segment(start: 65, text: "第二句")]
+        let material = try await Analyzer.prepareAnalysisMaterial(transcript: "第一句\n第二句", segments: segments) { _, chunk in chunk }
+        XCTAssertEqual(material, "[00:05] 第一句\n[01:05] 第二句")
+
+        // 长文按整行分块，每块仍带时间戳，不把定位依据丢在分块里。
+        let many = (0..<400).map { Segment(start: Double($0) * 3, text: "这是第\($0)句，包含足够长的文字用来触发分块逻辑。") }
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var values: [String] = []
+            func add(_ s: String) { lock.lock(); values.append(s); lock.unlock() }
+        }
+        let box = Box()
+        let long = try await Analyzer.prepareAnalysisMaterial(transcript: "长文", segments: many) { _, chunk in
+            box.add(chunk)
+            return "摘要"
+        }
+        XCTAssertGreaterThan(box.values.count, 1)
+        XCTAssertTrue(box.values.allSatisfy { $0.contains("[") })
+        XCTAssertTrue(long.contains("第 1 段"))
+    }
+
+    func testDailyDigestSaveFailureKeepsOldDigestReadable() throws {
+        let old = DailyDigest(dayKey: "2026-11-27", generatedAt: .now, recordingIDs: [1], headline: "昨天的复盘",
+                              timeline: [], highlights: [], blindSpotsAndAdvice: [], focusTomorrow: [], analyzedBy: "test", llmTokens: 1)
+        XCTAssertTrue(DailyDigest.save(old, in: tempDir))
+        // 把一个普通文件当成数据根目录：建目录失败，写入必须返回 false。
+        let blocked = tempDir.appendingPathComponent("blocked-root")
+        try Data("x".utf8).write(to: blocked)
+        let fresh = DailyDigest(dayKey: "2026-11-28", generatedAt: .now, recordingIDs: [2], headline: "今天的复盘",
+                                timeline: [], highlights: [], blindSpotsAndAdvice: [], focusTomorrow: [], analyzedBy: "test", llmTokens: 2)
+        XCTAssertFalse(DailyDigest.save(fresh, in: blocked))
+        XCTAssertNil(DailyDigest.load(dayKey: fresh.dayKey, in: tempDir))
+        XCTAssertEqual(DailyDigest.load(dayKey: old.dayKey, in: tempDir), old)
+    }
+
     func testDailyDigestJSONRoundTripAndEmptyDirectory() throws {
         XCTAssertTrue(DailyDigest.loadAll(in: tempDir).isEmpty)
         let digest = DailyDigest(dayKey: "2026-11-28", generatedAt: .now, recordingIDs: [1, 2],

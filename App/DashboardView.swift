@@ -6,6 +6,7 @@ struct DashboardView: View {
     @Environment(BeanStore.self) private var store
     @Environment(Navigator.self) private var nav
     @State private var digestDetail: DailyDigest?
+    @State private var showLegacyTodos = false
 
     private var week: [Recording] {
         let from = Calendar.current.date(byAdding: .day, value: -7, to: .now)!
@@ -127,10 +128,30 @@ struct DashboardView: View {
 
     private var recentAndTodos: some View {
         HStack(alignment: .top, spacing: 36) {
-            if store.settings.todoExtractMode == .off && store.openTodos.isEmpty {
-                todayLifeCard
+            if store.settings.todoExtractMode == .off {
+                // 复盘始终是左上角主位；历史遗留待办挪到下方紧凑可折叠区。
+                VStack(alignment: .leading, spacing: 10) {
+                    todayLifeCard
+                    if !store.openTodos.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Button { showLegacyTodos.toggle() } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: showLegacyTodos ? "chevron.down" : "chevron.right").font(.caption)
+                                    Text("遗留待办（\(store.openTodos.count)）").font(.callout.weight(.medium))
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            if showLegacyTodos { legacyTodos }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.card))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                // 仍有遗留待办或手动开了待办抽取：待办留在这里，紧凑可折叠。
                 VStack(alignment: .leading, spacing: 4) {
                     Text("接下来要做的").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.bottom, 8)
                     let todos = store.openTodos
@@ -235,6 +256,24 @@ struct DashboardView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var legacyTodos: some View {
+        ForEach(store.openTodos.prefix(6), id: \.todo.id) { item in
+            HStack(alignment: .top, spacing: 8) {
+                Button { store.toggleTodo(item.recording.id, item.todo.id) } label: {
+                    Circle().strokeBorder(.tertiary, lineWidth: 1.5).frame(width: 16, height: 16).contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                Text(item.todo.text).font(.callout).foregroundStyle(Theme.warm700).lineLimit(2)
+                Spacer()
+            }
+            .padding(.vertical, 4)
+        }
+        if store.openTodos.count > 6 {
+            Text("还有 \(store.openTodos.count - 6) 件，在录音页的「有待办」里。")
+                .font(.caption).foregroundStyle(.tertiary)
         }
     }
 

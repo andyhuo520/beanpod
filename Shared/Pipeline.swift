@@ -125,11 +125,12 @@ extension BeanStore {
     }
 
     /// 转写并整理一条录音。已有文字稿时只重新整理。
-    func process(_ id: UInt32, retranscribe: Bool = false, cloud: Bool = false) {
+    func process(_ id: UInt32, retranscribe: Bool = false, cloud: Bool = false, style: String? = nil) {
         guard recordings.contains(where: { $0.id == id && $0.downloaded }), stages[id] == nil else { return }
         // 重新转写：旧文字稿先留着，新的转出来了再换；转失败了旧的还在
         if retranscribe { retranscribing.insert(id) }
         if cloud { viaCloud.insert(id) }
+        if let style { pendingNoteStyles[id] = style }
         stages[id] = .queued
         workQueue.append(id)
         guard worker == nil else { return }
@@ -160,9 +161,8 @@ extension BeanStore {
     /// 为单条录音切换笔记风格并重新整理；风格写入 noteStyle，下次打开沿用。
     func reanalyze(_ id: UInt32, style: String) {
         guard let i = index(id), recordings[i].transcript != nil, stages[id] == nil else { return }
-        recordings[i].noteStyle = style
-        saveLibrary()
-        process(id)
+        // 风格不在这里写库：等本次纪要真正成功后由 runBody 一并提交。
+        process(id, style: style)
     }
 
     /// 豆仓现在是不是在前台。
@@ -236,6 +236,8 @@ extension BeanStore {
     /// 放在这里而不是各分支里，是为了整理失败、场景拦截建卡这些提前返回的情况也不会漏掉投影。
     private func run(_ id: UInt32) async {
         await runBody(id)
+        // 本次没成功落定风格就丢弃待提交值，下一次仍可用同一风格重试。
+        pendingNoteStyles.removeValue(forKey: id)
         guard recordings.contains(where: { $0.id == id }) else { return }
         #if os(macOS)
         finalizeStrangerCards(id)
@@ -367,6 +369,7 @@ extension BeanStore {
 
         // 2. 整理
         guard let i = index(id), let spoken = recordings[i].transcript else { return }
+        let recSegments = recordings[i].segments   // 带真实起止时间，整理时保留 [MM:SS] 定位依据
         // 录音时标过重点的句子，单独告诉分析模型：这些是说话人自己认为要紧的
         let flagged = Self.markedSentences(recordings[i])
         let transcript = flagged.isEmpty ? spoken
@@ -391,7 +394,9 @@ extension BeanStore {
             let profession = settings.profession, duration = rec.duration
             let params = noteParams(for: rec)
             do {
-                let material = try await Analyzer.prepareAnalysisMaterial(transcript: transcript, cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
+                let material = try await Analyzer.prepareAnalysisMaterial(transcript: transcript,
+                                                                          segments: recSegments,
+                                                                          cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
                     try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
                         let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config,
                                                                     isMaterial: params.isMaterial, todoMode: params.todoMode)
@@ -435,13 +440,15 @@ extension BeanStore {
         if !recordings[j].titleEdited, !result.title.isEmpty { recordings[j].title = result.title }
         recordings[j].summary = result.summary
         recordings[j].sections = result.sections
-        // 已存在（含用户手动保留）的旧待办一律不清空，只保留勾选状态；关闭待办抽取不影响存量。
-        let done = Set(recordings[j].todos.filter(\.done).map(\.text))
-        let todoTexts = recordings[j].todos.isEmpty ? result.todos : recordings[j].todos.map(\.text)
-        recordings[j].todos = todoTexts.map { Todo(text: $0, done: done.contains($0)) }
+        // 直接保留旧待办对象（UUID、勾选状态、同名重复项都不动）；关闭待办抽取也不清空存量。
+        recordings[j].todos = TodoMerge.keepingLegacy(recordings[j].todos, appending: result.todos)
         if !recordings[j].tagsEdited { recordings[j].tags = result.tags }   // 自己改过的标签不覆盖
         recordings[j].people = result.people
         recordings[j].analyzedBy = result.source
+        // 风格只随成功的模型纪要一起落定；粗分类兜底不提交风格。
+        if result.source != "关键词规则", let style = pendingNoteStyles.removeValue(forKey: id) {
+            recordings[j].noteStyle = style
+        }
         saveLibrary()
 
         // 3. 润色：按设置决定用规则去语气词、AI 逐句润色，或跳过；原文照旧留着
@@ -802,7 +809,12 @@ extension BeanStore {
             }
             let digest = try DailyDigest.parse(outcome.0, dayKey: dayKey, recordingIDs: ids,
                                                source: outcome.2.model, tokens: outcome.1.totalTokens)
-            _ = DailyDigest.save(digest, in: dataRoot)
+            // 先落盘成功，再更新内存卡片并提示；写失败时旧复盘保持可读、卡片不变。
+            guard DailyDigest.save(digest, in: dataRoot) else {
+                problem = Problem(title: String(localized: "今日复盘没能保存"),
+                                  detail: String(localized: "原来的复盘还在。检查磁盘空间后再试一次。"), action: .settings)
+                return
+            }
             digests[dayKey] = digest
             recordLLMUsage(task: .analyzeFinal, tier: .primary, config: outcome.2, recordingID: nil, usage: outcome.1)
             addLog("今日数字人生复盘已生成：\(dayKey)")

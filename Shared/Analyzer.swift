@@ -129,33 +129,63 @@ nonisolated enum Analyzer {
             user: chunk, json: false)
     }
 
+    private static func stamp(_ start: TimeInterval) -> String {
+        let total = Int(max(0, start))
+        return String(format: "[%02d:%02d]", total / 60, total % 60)
+    }
+
+    /// 把带逐句时间戳的文字稿喂给模型：每句前保留 `[MM:SS]`，长文分块也按行切，定位依据不丢。
     static func prepareAnalysisMaterial(
         transcript: String,
+        segments: [Segment]? = nil,
         cloud: Bool = false,
         summarizeWith: @Sendable @escaping (Int, String) async throws -> String
     ) async throws -> String {
-        guard transcript.count > 9000 else { return transcript }
-        let chunks = split(transcript, size: 6000)
-        guard cloud else {
-            // 本机 llama-server 是 -np 1：并发只会排队，保持严格串行。
-            var notes: [String] = []
-            for (i, chunk) in chunks.enumerated() {
-                let note = try await summarizeWith(i, chunk)
-                notes.append("【第 \(i + 1) 段】\n" + note)
+        let lines: [String]
+        if let segments, !segments.isEmpty {
+            lines = segments.map { stamp($0.start) + " " + $0.text }
+        } else if transcript.count <= 9000 {
+            return transcript
+        } else {
+            lines = [transcript]
+        }
+        let stamped = lines.joined(separator: "\n")
+        if stamped.count <= 9000 { return stamped }
+
+        // 按整行切块，绝不把一句的时间戳和正文拆散。
+        var chunks: [String] = []
+        var current = ""
+        for line in lines {
+            if !current.isEmpty, current.count + line.count + 1 > 6_000 {
+                chunks.append(current)
+                current = line
+            } else {
+                current += (current.isEmpty ? "" : "\n") + line
+            }
+        }
+        if !current.isEmpty { chunks.append(current) }
+        guard chunks.count > 1 else { return chunks.first ?? stamped }
+
+        if cloud {
+            var notes = [String](repeating: "", count: chunks.count)
+            try await withThrowingTaskGroup(of: (Int, String).self) { group in
+                var iterator = chunks.enumerated().makeIterator()
+                for _ in 0..<min(3, chunks.count) {
+                    guard let (i, chunk) = iterator.next() else { break }
+                    group.addTask { (i, try await summarizeWith(i, chunk)) }
+                }
+                for try await (i, note) in group {
+                    notes[i] = "【第 \(i + 1) 段】\n" + note
+                    if let (j, chunk) = iterator.next() { group.addTask { (j, try await summarizeWith(j, chunk)) } }
+                }
             }
             return notes.joined(separator: "\n\n")
         }
-        var notes = [String](repeating: "", count: chunks.count)
-        try await withThrowingTaskGroup(of: (Int, String).self) { group in
-            var iterator = chunks.enumerated().makeIterator()
-            for _ in 0..<min(3, chunks.count) {
-                guard let (i, chunk) = iterator.next() else { break }
-                group.addTask { (i, try await summarizeWith(i, chunk)) }
-            }
-            for try await (i, note) in group {
-                notes[i] = "【第 \(i + 1) 段】\n" + note
-                if let (j, chunk) = iterator.next() { group.addTask { (j, try await summarizeWith(j, chunk)) } }
-            }
+        // 本机 llama-server 是 -np 1：并发只会排队，保持严格串行。
+        var notes: [String] = []
+        for (i, chunk) in chunks.enumerated() {
+            let note = try await summarizeWith(i, chunk)
+            notes.append("【第 \(i + 1) 段】\n" + note)
         }
         return notes.joined(separator: "\n\n")
     }

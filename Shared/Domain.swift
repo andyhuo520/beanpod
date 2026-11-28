@@ -377,6 +377,13 @@ nonisolated struct Todo: Codable, Equatable, Identifiable {
     var done = false
 }
 
+nonisolated enum TodoMerge {
+    /// 直接保留旧待办对象（含 UUID 与各自的勾选状态）；同名一勾一未勾也不会互相覆盖。
+    static func keepingLegacy(_ existing: [Todo], appending new: [String]) -> [Todo] {
+        existing.isEmpty ? new.map { Todo(text: $0) } : existing
+    }
+}
+
 nonisolated struct Recording: Identifiable, Equatable, Codable {
     let id: UInt32
     var size: UInt32
