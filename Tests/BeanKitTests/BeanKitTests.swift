@@ -290,6 +290,18 @@ func reply(_ type: UInt8, _ id: UInt8, status: UInt8 = 1, _ payload: [UInt8] = [
     #expect(cues.map(\.end) == [7.0, 64.0])   // 滚动合并后取最后一块的结束时间
 }
 
+@Test func englishPeriodsEndSentencesExceptCommonAbbreviations() {
+    func merged(_ pieces: [String]) -> [String] {
+        let cues = pieces.enumerated().map { SubtitleParser.Cue(start: Double($0.offset) * 2, text: $0.element, end: Double($0.offset) * 2 + 2) }
+        return SubtitleParser.coalesce(cues).map(\.text)
+    }
+    #expect(merged(["This is a cat.", "Next one"]) == ["This is a cat.", "Next one"])
+    // 缩写后的句点不断句，和下一块继续拼成同一句。
+    #expect(merged(["It happened in the U.S.", "last year"]) == ["It happened in the U.S. last year"])
+    #expect(merged(["Use e.g.", "an apple"]) == ["Use e.g. an apple"])
+    #expect(merged(["Ask Dr.", "Smith tomorrow"]) == ["Ask Dr. Smith tomorrow"])
+}
+
 @Test func coalescesShortSubtitleFragmentsIntoReadableSentences() {
     // 模拟平台每 2 秒吐一帧的碎字幕：同一句话被切成多块，句号处才断句。
     var vtt = "WEBVTT\n\n"

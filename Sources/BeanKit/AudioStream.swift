@@ -116,7 +116,6 @@ public final class Mono16kStreamReader {
             outputBuffer.frameLength = 0
             var convError: NSError?
             var readFailed = false
-            var readFailedMidStream = false
             let status = converter.convert(to: outputBuffer, error: &convError) { requestedPackets, outStatus in
                 if self.inputEOF {
                     outStatus.pointee = .endOfStream
@@ -131,7 +130,6 @@ public final class Mono16kStreamReader {
                     let atNormalEOF = self.file.framePosition >= self.file.length
                     self.inputEOF = true
                     readFailed = !atNormalEOF
-                    readFailedMidStream = !atNormalEOF && self.framesDelivered > 0
                     outStatus.pointee = .endOfStream
                     return nil
                 }
@@ -145,10 +143,11 @@ public final class Mono16kStreamReader {
             }
 
             let produced = Int(outputBuffer.frameLength)
-            if readFailedMidStream && framesDelivered + produced > 0 {
-                throw AudioStreamError.truncatedDecode(framesDelivered: framesDelivered + produced)
-            }
-            if (status == .error || readFailed) && produced == 0 && framesDelivered == 0 {
+            // 转换器报错或底层读取失败都不能静默当文件尾：有帧就判截断、没帧就判不可读。
+            if status == .error || readFailed {
+                if framesDelivered + produced > 0 {
+                    throw AudioStreamError.truncatedDecode(framesDelivered: framesDelivered + produced)
+                }
                 throw AudioStreamError.unreadable
             }
             if status == .endOfStream || (inputEOF && produced == 0) {

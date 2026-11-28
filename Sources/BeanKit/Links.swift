@@ -164,9 +164,10 @@ public enum SubtitleParser {
             guard let last = s.last else { return false }
             if "。！？!?…".contains(last) { return true }
             if last == "." {
-                // 英文缩写（U.S.、e.g.）后面的句点不当成断句
-                let letters = s.dropLast().suffix(2).filter(\.isLetter).count
-                return letters < 2
+                // 常见缩写末尾的句点不算断句；其他英文句号一律成句。
+                let lower = s.lowercased()
+                let abbreviations = ["u.s.", "e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "prof.", "vs.", "etc."]
+                return !abbreviations.contains { lower.hasSuffix($0) }
             }
             return false
         }
@@ -196,7 +197,8 @@ public enum SubtitleParser {
                 chars = 0
             }
             if !text.isEmpty {
-                if let a = text.last, let b = piece.first, isLatin(a) && isLatin(b) { text += " " }
+                if let a = text.last, let b = piece.first,
+                   (isLatin(a) && isLatin(b)) || (a == "." && isLatin(b)) { text += " " }
             }
             text += piece
             chars += piece.count

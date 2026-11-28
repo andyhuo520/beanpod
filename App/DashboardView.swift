@@ -194,7 +194,12 @@ struct DashboardView: View {
                     HStack {
                         Label("录音豆里有 \(toDownload) 条录音还没下载", systemImage: "icloud.and.arrow.down")
                         Spacer()
-                        if store.wifiSyncWorthOffering { Button("Wi‑Fi 快传…") { nav.confirmWiFiSync = true } }
+                        if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
+                            Button("Wi‑Fi 快传（快约 10 倍）…") { nav.confirmWiFiSync = true }
+                                .buttonStyle(.borderedProminent).tint(Theme.accent)
+                        } else if store.wifiSyncWorthOffering {
+                            Button("Wi‑Fi 快传…") { nav.confirmWiFiSync = true }
+                        }
                         Button("全部下载") { store.downloadAll() }.disabled(store.pull != nil || !store.encryptionReady)
                     }
                 }

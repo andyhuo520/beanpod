@@ -29,21 +29,23 @@ nonisolated final class BLEClient: NSObject, @unchecked Sendable, @preconcurrenc
         didSet { if link != oldValue { emitLink(link, name: active?.name) } }
     }
 
+    // 用 main.async 而不是 Task：BLE 状态机是串行的，界面回调必须严格 FIFO，
+    // 否则「传完了」可能抢在前面的切片包之前送达主 actor。
     private func emitLink(_ value: Link, name: String?) {
-        Task { @MainActor [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.mainName = name
             self.onLink(value)
         }
     }
     private func emitFound(_ devices: [FoundDevice]) {
-        Task { @MainActor [weak self] in self?.onFound(devices) }
+        DispatchQueue.main.async { [weak self] in self?.onFound(devices) }
     }
     private func emitPacket(_ packet: Packet) {
-        Task { @MainActor [weak self] in self?.onPacket(packet) }
+        DispatchQueue.main.async { [weak self] in self?.onPacket(packet) }
     }
     private func emitLog(_ text: String) {
-        Task { @MainActor [weak self] in self?.onLog(text) }
+        DispatchQueue.main.async { [weak self] in self?.onLog(text) }
     }
     private var central: CBCentralManager!
     private var peripherals: [UUID: CBPeripheral] = [:]

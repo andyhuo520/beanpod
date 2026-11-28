@@ -122,8 +122,8 @@ final class BeanStore {
     var people: [Person] = [] { didSet { refreshPeopleVisibilityCache() } }
     var peopleError: String?
     /// 侧栏计数与人物页待认识列表只读这两个内存缓存，渲染期不再逐卡查 SQLite。
-    @ObservationIgnored var visiblePendingIDs: Set<UUID> = []
-    @ObservationIgnored var pendingPeopleCountCache = 0
+    var visiblePendingIDs: Set<UUID> = []
+    var pendingPeopleCountCache = 0
     var pendingPeopleCount: Int { pendingPeopleCountCache }
     #if os(macOS)
     /// 声纹分人后尚未建卡、等场景确定再决定是否升格的新声音（按录音 id 缓存）。
@@ -147,7 +147,6 @@ final class BeanStore {
     /// library.json 的后台防抖写盘：主 actor 只做值快照，编码与原子写都在这条队列上。
     @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.beanpod.library-save", qos: .utility)
     @ObservationIgnored private var saveWork: DispatchWorkItem?
-    @ObservationIgnored private var saveGeneration: UInt64 = 0
     var queue: [UInt32] = []
     /// 每条录音当前处在流水线的哪一步；不在表里就是空闲。
     var stages: [UInt32: Stage] = [:] { didSet { trackStages(from: oldValue) } }
@@ -1213,11 +1212,9 @@ final class BeanStore {
     func saveLibrary() {
         let snapshot = recordings.filter(\.downloaded)
         let url = libraryURL
-        saveGeneration += 1
-        let generation = saveGeneration
+        // 旧 work 取消后不会再执行，串行队列保证同一时刻只有一次写盘，无需跨线程读 generation。
         saveWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.saveGeneration == generation else { return }
+        let work = DispatchWorkItem {
             let data = try? JSONEncoder().encode(snapshot)
             try? data?.write(to: url, options: .atomic)
         }
@@ -1229,7 +1226,6 @@ final class BeanStore {
     func flushLibrarySync() {
         saveWork?.cancel()
         saveWork = nil
-        saveGeneration += 1
         let snapshot = recordings.filter(\.downloaded)
         let url = libraryURL
         saveQueue.sync {

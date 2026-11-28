@@ -210,14 +210,16 @@ actor SpeakerEngine {
             guard let channel = sampleBuffer.floatChannelData else { break }
             let samples = Array(UnsafeBufferPointer(start: channel[0], count: Int(sampleBuffer.frameLength)))
             let t0 = Double(start) / 16000
-            let local = d.process(samples: samples).map {
-                DiarizedSegment(start: t0 + Double($0.start), end: t0 + Double($0.end), speaker: $0.speaker)
+            // d.process 返回窗内 0-based 时间；提声纹必须传相对分段，只有 WindowLinker 用绝对时间。
+            let relative = d.process(samples: samples).map {
+                DiarizedSegment(start: Double($0.start), end: Double($0.end), speaker: $0.speaker)
             }
-            var sums: [Int: [Float]] = [:], counts: [Int: Int] = [:]
-            for e in embeddings(for: samples, segments: local) {
+            let relativeTurns = relative.map { WindowLinker.Turn(start: $0.start, end: $0.end, speaker: $0.speaker) }
+            var sums: [Int: [Float]] = [:]
+            for e in embeddings(for: samples, segments: relative) {
                 var s = sums[e.speaker] ?? [Float](repeating: 0, count: e.vector.count)
                 for i in 0..<min(s.count, e.vector.count) { s[i] += e.vector[i] }
-                sums[e.speaker] = s; counts[e.speaker, default: 0] += 1
+                sums[e.speaker] = s
             }
             var centroids: [Int: [Float]] = [:]
             for (spk, s) in sums {
@@ -225,7 +227,7 @@ actor SpeakerEngine {
                 if len > 0 { centroids[spk] = s.map { $0 / len } }
             }
             windows.append(WindowLinker.Window(
-                turns: local.map { WindowLinker.Turn(start: $0.start, end: $0.end, speaker: $0.speaker) },
+                turns: WindowLinker.absoluteTurns(relativeTurns, windowStart: t0),
                 centroids: centroids,
                 keepFrom: index == 0 ? 0 : t0 + Self.windowOverlap,
                 cutAt: start + Int64(count) >= file.length ? nil : t0 + Self.windowSeconds))

@@ -1205,7 +1205,12 @@ struct RecordingsView: View {
                     Button("取消下载", systemImage: "xmark.circle") { store.cancelDownloads() }
                 } else if store.recordings.contains(where: { $0.onDevice && !$0.downloaded && !$0.inProgress }) {
                     Button("全部下载", systemImage: "arrow.down.circle") { store.downloadAll() }.disabled(!store.encryptionReady)
-                    if store.wifiSyncWorthOffering { Button("用 Wi‑Fi 快传…", systemImage: "wifi") { nav.confirmWiFiSync = true } }
+                    if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
+                        Button("用 Wi‑Fi 快传（快约 10 倍）…", systemImage: "wifi") { nav.confirmWiFiSync = true }
+                            .tint(Theme.accent)
+                    } else if store.wifiSyncWorthOffering {
+                        Button("用 Wi‑Fi 快传…", systemImage: "wifi") { nav.confirmWiFiSync = true }
+                    }
                 }
             }
             Section("按场景看") {
@@ -2205,7 +2210,6 @@ var targetStart: TimeInterval? = nil
     }
 
     private struct RowMeta {
-        var nextStarts: [TimeInterval]
         var marked: Set<TimeInterval>
     }
 
@@ -2222,20 +2226,18 @@ var targetStart: TimeInterval? = nil
         return line.isEmpty ? nil : line
     }
 
-    /// 一次线性归并算出每句的下界与命中标记，替代行内 `first { $0.start > ... }` 的 O(N²) 扫描。
+    /// 一次线性归并算出命中标记，替代行内逐句全文扫描；每句的下界用相邻下标 O(1) 现算，零数组分配。
     private func makeRowMeta() -> RowMeta {
-        let starts = recording.segments.map(\.start)
-        let n = starts.count
-        var nexts = [TimeInterval](repeating: .infinity, count: n)
-        if n > 1 {
-            for i in (0..<(n - 1)).reversed() { nexts[i] = starts[i + 1] }
-        }
+        let segs = recording.segments
+        let n = segs.count
         var marked = Set<TimeInterval>()
         if !recording.marks.isEmpty {
             let sorted = recording.marks.sorted()
             var m = 0
             for i in 0..<n {
-                let s = starts[i], next = nexts[i], first = i == 0
+                let s = segs[i].start
+                let next = nextStart(i)
+                let first = i == 0
                 if !first { while m < sorted.count, sorted[m] < s { m += 1 } }
                 while m < sorted.count, sorted[m] < next {
                     if first || sorted[m] >= s { marked.insert(s) }
@@ -2243,7 +2245,12 @@ var targetStart: TimeInterval? = nil
                 }
             }
         }
-        return RowMeta(nextStarts: nexts, marked: marked)
+        return RowMeta(marked: marked)
+    }
+
+    /// 第 i 句的下界：下一句开头，末句用无穷大。不分配数组。
+    private func nextStart(_ i: Int) -> TimeInterval {
+        i + 1 < recording.segments.count ? recording.segments[i + 1].start : .infinity
     }
 
     var body: some View {
@@ -2292,12 +2299,13 @@ var targetStart: TimeInterval? = nil
                             isCurrent: active == i,
                             isHighlighted: highlight == seg.start,
                             isHovered: hovered == seg.start,
+                            isDimmed: store.playingID == recording.id && active != i,
                             canListen: canListen,
                             useClean: showClean && seg.clean != nil,
                             viewMode: view,
                             editing: editing,
                             loopCount: active == i && store.loopSpan != nil ? store.loopCount : nil,
-                            lineProgress: active == i ? progress(i, meta: meta) : nil,
+                            lineProgress: active == i ? progress(i) : nil,
                             actions: rowActions
                         )
                         .id(seg.start)
@@ -2330,13 +2338,8 @@ var targetStart: TimeInterval? = nil
     /// 滚到目标句并高亮两秒半，让人看清是从人物页哪一句跳过来的。
     private func jump(to start: TimeInterval?, proxy: ScrollViewProxy) {
         guard let start, !recording.segments.isEmpty else { return }
-        // 取第一句开头不早于目标的句子，不再用 0.3 秒容差跳到前一位说话人。
-        var lo = 0, hi = recording.segments.count - 1, idx: Int?
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2
-            if recording.segments[mid].start >= start { idx = mid; hi = mid - 1 } else { lo = mid + 1 }
-        }
-        guard let idx else { return }
+        // 命中「目标时间所在的那句」：last start <= start；落在区间内不会跳到下一句，末句也能命中。
+        guard let idx = index(at: start) ?? (start < recording.segments[0].start ? 0 : nil) else { return }
         let key = recording.segments[idx].start
         withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(key, anchor: .center) }
         highlight = key
@@ -2404,9 +2407,9 @@ var targetStart: TimeInterval? = nil
     }
 
     /// 这一句读到哪了（0…1），只有当前句需要这个值。
-    private func progress(_ i: Int, meta: RowMeta) -> Double {
+    private func progress(_ i: Int) -> Double {
         let s = recording.segments[i].start
-        let next = i + 1 < meta.nextStarts.count ? meta.nextStarts[i] : max(s + 0.5, recording.duration)
+        let next = min(nextStart(i), max(s + 0.5, recording.duration))
         return max(0, min(1, (store.playhead - s) / max(0.3, next - s)))
     }
 
@@ -2568,7 +2571,8 @@ var targetStart: TimeInterval? = nil
             toggleMark: { i, marked in
                 let seg = recording.segments[i]
                 if marked {
-                    for m in recording.marks where m >= seg.start && m < makeRowMeta().nextStarts[i] {
+                    let next = nextStart(i)
+                    for m in recording.marks where (i == 0 || m >= seg.start) && m < next {
                         store.removeMark(recording.id, m)
                     }
                 } else {
@@ -2593,46 +2597,52 @@ var targetStart: TimeInterval? = nil
     private func speakerPicker(_ target: SpeakerPickerTarget) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("这句是谁说的").font(.headline)
-            ForEach(Array(recording.speakers.enumerated()), id: \.offset) { n, name in
-                Button(name) {
-                    store.setSpeaker(recording.id, start: target.segmentStart, to: n)
-                    speakerPickerTarget = nil
-                }
-                .buttonStyle(.plain)
-            }
-            Button("新增说话人") {
-                store.addSpeaker(recording.id, start: target.segmentStart)
-                speakerPickerTarget = nil
-            }
-            .buttonStyle(.plain)
-            Divider()
-            Text("改归人物").font(.caption).foregroundStyle(.secondary)
-            if let me = store.people.first(where: \.isMe) {
-                Button { store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: me.id); speakerPickerTarget = nil } label: {
-                    Label("我", systemImage: "person.fill")
-                }.buttonStyle(.plain)
-            } else {
-                Button {
-                    if let meID = store.createPerson(name: "我", status: .confirmed, isMe: true) {
-                        store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: meID)
+            // 上百位说话人/联系人也能滚动选择，底部操作不会被列表挤出弹层。
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(recording.speakers.enumerated()), id: \.offset) { n, name in
+                        Button(name) {
+                            store.setSpeaker(recording.id, start: target.segmentStart, to: n)
+                            speakerPickerTarget = nil
+                        }
+                        .buttonStyle(.plain)
                     }
-                    speakerPickerTarget = nil
-                } label: { Label("标为我", systemImage: "person.fill") }.buttonStyle(.plain)
-            }
-            ForEach(store.confirmedPeople) { p in
-                Button {
-                    store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: p.id)
-                    speakerPickerTarget = nil
-                } label: { Label(p.displayName, systemImage: "person.crop.circle") }
-                .buttonStyle(.plain)
-            }
-            Button {
-                if let pid = store.createPerson(name: "", status: .pending) {
-                    store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: pid)
+                    Button("新增说话人") {
+                        store.addSpeaker(recording.id, start: target.segmentStart)
+                        speakerPickerTarget = nil
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                    Text("改归人物").font(.caption).foregroundStyle(.secondary)
+                    if let me = store.people.first(where: \.isMe) {
+                        Button { store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: me.id); speakerPickerTarget = nil } label: {
+                            Label("我", systemImage: "person.fill")
+                        }.buttonStyle(.plain)
+                    } else {
+                        Button {
+                            if let meID = store.createPerson(name: "我", status: .confirmed, isMe: true) {
+                                store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: meID)
+                            }
+                            speakerPickerTarget = nil
+                        } label: { Label("标为我", systemImage: "person.fill") }.buttonStyle(.plain)
+                    }
+                    ForEach(store.confirmedPeople) { p in
+                        Button {
+                            store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: p.id)
+                            speakerPickerTarget = nil
+                        } label: { Label(p.displayName, systemImage: "person.crop.circle") }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        if let pid = store.createPerson(name: "", status: .pending) {
+                            store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: pid)
+                        }
+                        speakerPickerTarget = nil
+                    } label: { Label("升格为待认识人物", systemImage: "person.crop.circle.badge.questionmark") }
+                    .buttonStyle(.plain)
                 }
-                speakerPickerTarget = nil
-            } label: { Label("升格为待认识人物", systemImage: "person.crop.circle.badge.questionmark") }
-            .buttonStyle(.plain)
+            }
+            .frame(maxHeight: 360)
             if let n = target.localSpeaker, recording.speakers.indices.contains(n) {
                 Divider()
                 Button("改名…") { newName = recording.speakers[n]; renaming = n; speakerPickerTarget = nil }
@@ -2669,6 +2679,8 @@ private struct TranscriptRowView: View, Equatable {
     let isCurrent: Bool
     let isHighlighted: Bool
     let isHovered: Bool
+    /// 仅在这条正在播放、且不是当前句时淡化；未播放的正文保持主色。
+    let isDimmed: Bool
     let canListen: Bool
     let useClean: Bool
     let viewMode: TranscriptView.Shown
@@ -2683,7 +2695,7 @@ private struct TranscriptRowView: View, Equatable {
             && a.speakerColor == b.speakerColor && a.translated == b.translated
             && a.isMarked == b.isMarked && a.isCurrent == b.isCurrent
             && a.isHighlighted == b.isHighlighted && a.isHovered == b.isHovered
-            && a.canListen == b.canListen && a.useClean == b.useClean
+            && a.isDimmed == b.isDimmed && a.canListen == b.canListen && a.useClean == b.useClean
             && a.viewMode == b.viewMode && a.editing == b.editing
             && a.loopCount == b.loopCount && a.lineProgress == b.lineProgress
     }
@@ -2738,7 +2750,7 @@ private struct TranscriptRowView: View, Equatable {
                             Text(spoken(shown, fraction: fraction)).lineSpacing(5)
                         } else {
                             Text(shown).modifier(Selectable(on: !canListen)).lineSpacing(5)
-                                .foregroundStyle(isCurrent ? .primary : .secondary)
+                                .foregroundStyle(isDimmed ? .secondary : .primary)
                         }
                     }
                     if let translated { translationLine(translated, solo: viewMode == .translated) }

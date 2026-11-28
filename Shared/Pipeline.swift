@@ -64,10 +64,10 @@ extension BeanStore {
             tier: .light, mode: llmAnalysisMode,
             primary: settings.primaryCloudEndpoint, light: settings.lightCloudEndpoint,
             localReady: localLLMReady, lightUseLocalFirst: settings.lightUseLocalFirst
-        ).contains { candidate in
+        ).first.map { candidate in
             if case .cloud = candidate { return true }
             return false
-        }
+        } ?? false
     }
 
     /// 按分级路由器给出的顺序依次尝试可用模型，直到有一次调用成功。

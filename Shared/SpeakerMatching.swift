@@ -218,6 +218,12 @@ nonisolated enum WindowLinker {
 
     static let linkThreshold: Float = 0.60
 
+    /// 窗内分段是 0-based；只有送进 WindowLinker 时才换算到绝对时间轴。
+    /// 声纹提取必须继续使用未加偏移的窗内分段，否则第 2 窗起会整窗越界。
+    nonisolated static func absoluteTurns(_ relative: [Turn], windowStart: TimeInterval) -> [Turn] {
+        relative.map { Turn(start: $0.start + windowStart, end: $0.end + windowStart, speaker: $0.speaker) }
+    }
+
     /// 把各窗口的本地说话人编号并成全篇统一的编号：中心向量余弦 ≥ 阈值的视为同一人，否则新开一个。
     static func merge(_ windows: [Window], cosine: ([Float], [Float]) -> Float) -> [Turn] {
         var centroids: [[Float]] = []

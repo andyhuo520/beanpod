@@ -132,9 +132,11 @@ extension BeanStore {
         }
         // 碎字幕按句合并：3,599 条 2 秒碎片收敛为数百句，浏览/搜索/AI 分析都跟着受益。
         let cues = SubtitleParser.coalesce(best.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.map(SubtitleParser.parse) ?? [])
-        let expected = infoDuration ?? cues.last?.end ?? cues.last?.start
+        // 取两者较大值：info.json 的 duration 有时缺失或偏短，字幕末句时间戳反而更接近真实总长。
+        let subtitleEnd = cues.last?.end ?? cues.last?.start
+        let expected = [infoDuration, subtitleEnd].compactMap { $0 }.max()
         let usableAudio = await recoverTruncatedAudio(id, audio: audio, expected: expected, work: work,
-                                                       args: args, login: login, routes: routes, tool: tool)
+                                                       url: url, login: login, routes: routes, tool: tool)
         await finishLinkImport(id, audio: usableAudio, title: title, author: author, page: page, platform: platform,
                                cues: cues, fetchVideo: true, expectedDuration: expected)
     }
@@ -172,18 +174,32 @@ extension BeanStore {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("beanpod-redownload-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
+        let platform = LinkTools.platform(of: source)
         let args = Self.ytdlpArgs(output: work.appendingPathComponent("media.%(ext)s").path, url: source)
-        let cookies = Self.cookieFile(LinkTools.platform(of: source))
+        let cookies = Self.cookieFile(platform)
         let login = FileManager.default.fileExists(atPath: cookies.path) ? ["--cookies", cookies.path] : []
-        let result = await Self.runTool(tool, login + args, onLine: { _ in })
-        let audio = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil))?
-            .first { ["m4a", "mp3", "opus", "ogg", "wav", "aac", "flac", "webm", "mp4"].contains($0.pathExtension.lowercased())
-                && !$0.lastPathComponent.contains(".info.") }
-        guard result.status == 0, let audio else {
+        // 和 runLink 一样换网络路线重试：国内平台先直连，国外平台先按系统代理设置。
+        let direct = ["--proxy", ""]
+        let routes: [[String]] = Self.domesticPlatforms.contains(platform) ? [direct, [], direct] : [[], direct, []]
+        func mediaFiles() -> [URL] {
+            ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [])
+                .filter { ["m4a", "mp3", "opus", "ogg", "wav", "aac", "flac", "webm", "mp4"].contains($0.pathExtension.lowercased())
+                    && !$0.lastPathComponent.contains(".info.") }
+        }
+        var result = await Self.runTool(tool, login + routes[0] + args, onLine: { _ in })
+        for (n, route) in routes.dropFirst().enumerated() {
+            guard result.status != 0,
+                  Self.looksLikeNetworkTrouble(result.errors) || Self.needsLogin(result.errors) || Self.looksLikeRegionBlock(result.errors) else { break }
+            addLog("重新下载第 \(n + 2) 次（\(route.isEmpty ? "按系统代理设置" : "直连")），上次：\(result.errors.suffix(100))")
+            for file in mediaFiles() { try? FileManager.default.removeItem(at: file) }
+            result = await Self.runTool(tool, login + route + args, onLine: { _ in })
+        }
+        guard result.status == 0, let audio = mediaFiles().first else {
             addLog("重新下载音频失败：\(result.errors.suffix(240))")
             problem = Problem(title: String(localized: "音频没下下来"), detail: String(localized: "原链接这次没拿到声音。文字稿和笔记都留着，可以过一会儿再试。"))
             return
         }
+        let expected = await Self.probeDurationAsync(audio)
         let dest = wavURL(id)
         do {
             let res = try await Task.detached(priority: .userInitiated) {
@@ -194,8 +210,16 @@ extension BeanStore {
                 recordings[i].downloaded = true
                 saveLibrary()
             }
-            toast("checkmark.circle.fill", String(localized: "音频补好了，笔记和字幕都留着"))
-            addLog("素材 \(id) 音频重新下载完成：\(Int(res.duration))s")
+            if let expected, expected >= 60, res.duration < expected * 0.85 {
+                addLog("素材 \(id) 重新下载后音频仍不完整：\(Int(res.duration))s / 原片 \(Int(expected))s")
+                problem = Problem(
+                    title: String(localized: "音频仍不完整：仅拿到 \(Int(res.duration)) 秒 / 原片 \(Int(expected)) 秒"),
+                    detail: String(localized: "已经换线路重下过一次，仍然缺了一截。笔记和字幕都保留着，可以稍后再试。")
+                )
+            } else {
+                addLog("素材 \(id) 音频重新下载完成：\(Int(res.duration))s" + (expected.map { " / 原片 \(Int($0))s" } ?? ""))
+                toast("checkmark.circle.fill", String(localized: "音频补好了，笔记和字幕都留着"))
+            }
         } catch {
             problem = Problem(title: String(localized: "音频没能转换"), detail: error.localizedDescription)
         }
@@ -206,34 +230,55 @@ extension BeanStore {
         return Double(file.length) / file.processingFormat.sampleRate
     }
 
+    /// CoreAudio 打不开 webm/opus 等原生流时，用 ffprobe 读时长；再不行转 16k WAV 后核验真实时长。
+    nonisolated static func probeDurationAsync(_ url: URL) async -> Double? {
+        if let direct = audioDuration(url) { return direct }
+        guard let ffprobe = await findTool("ffprobe") else { return nil }
+        let r = await runTool(ffprobe, ["-v", "error", "-show_entries", "format=duration",
+                                        "-of", "default=nw=1:nk=1", url.path]) { _ in }
+        let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard r.status == 0, let seconds = Double(text), seconds > 0 else { return nil }
+        return seconds
+    }
+
     /// 音频明显短于原片/字幕时先尝试补齐：ffmpeg 强解一遍 → 换一条网络路线重下一次（最多一次）。
     /// 都补不齐也不静默放行，由 finishLinkImport 弹明确告警。
     private func recoverTruncatedAudio(_ id: UUID, audio: URL, expected: Double?, work: URL,
-                                       args: [String], login: [String], routes: [[String]], tool: String) async -> URL {
-        guard let expected, expected >= 60, let actual = Self.audioDuration(audio), actual < expected * 0.85 else { return audio }
+                                       url: String, login: [String], routes: [[String]], tool: String) async -> URL {
+        guard let expected, expected >= 60 else { return audio }
+        var actual = await Self.probeDurationAsync(audio) ?? 0
+        if actual <= 0 {
+            // webm/opus 等流 CoreAudio 与 ffprobe 都可能读不出，先转 WAV 再按真实样本数核验。
+            let probeWAV = work.appendingPathComponent("probe.wav")
+            if let result = try? AudioStream.transcodeToMono16kWAV(from: audio, to: probeWAV, minSamples: 1601) {
+                actual = result.duration
+            }
+        }
+        guard actual > 0, actual < expected * 0.85 else { return audio }
         addLog("音频疑似截断：收到 \(Int(actual))s / 原片 \(Int(expected))s，先用 ffmpeg 全量重解")
         if let ffmpeg = await Self.findTool("ffmpeg") {
             let retry = work.appendingPathComponent("recovered.wav")
             let r = await Self.runTool(ffmpeg, ["-v", "error", "-y", "-i", audio.path, "-vn", "-ar", "16000",
                                                 "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", retry.path]) { _ in }
-            if r.status == 0, let fixed = Self.audioDuration(retry), fixed > actual { return retry }
+            if r.status == 0, let fixed = await Self.probeDurationAsync(retry), fixed >= expected * 0.85 { return retry }
         }
-        // 源本身就不全：换一条网络路线再下一次，避免把半截流当成功。
+        // 源本身就不全：换一条网络路线再下一次，下载到独立子目录，避免 yt-dlp 见到旧 media.* 直接跳过。
         guard let route = routes.first(where: { $0 != routes[0] }) else { return audio }
-        for file in (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [] {
-            if file != audio { try? FileManager.default.removeItem(at: file) }
-        }
+        let retryDir = work.appendingPathComponent("retry", isDirectory: true)
+        try? FileManager.default.createDirectory(at: retryDir, withIntermediateDirectories: true)
+        let retryArgs = Self.ytdlpArgs(output: retryDir.appendingPathComponent("media.%(ext)s").path, url: url)
         let onProgress: @Sendable (String) -> Void = { [weak self] line in
             guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
             Task { @MainActor in
                 if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) { self?.linkJobs[k].progress = percent / 100 }
             }
         }
-        let again = await Self.runTool(tool, login + route + args, onLine: onProgress)
-        if again.status == 0, let fresh = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil))?
-            .first(where: { ["m4a", "mp3", "opus", "ogg", "wav", "aac", "flac", "webm", "mp4"].contains($0.pathExtension.lowercased())
-                && !$0.lastPathComponent.contains(".info.") }),
-           let redone = Self.audioDuration(fresh), redone > actual { return fresh }
+        let again = await Self.runTool(tool, login + route + retryArgs, onLine: onProgress)
+        if again.status == 0,
+           let fresh = (try? FileManager.default.contentsOfDirectory(at: retryDir, includingPropertiesForKeys: nil))?
+               .first(where: { ["m4a", "mp3", "opus", "ogg", "wav", "aac", "flac", "webm", "mp4"].contains($0.pathExtension.lowercased())
+                   && !$0.lastPathComponent.contains(".info.") }),
+           let redone = await Self.probeDurationAsync(fresh), redone >= expected * 0.85 { return fresh }
         return audio
     }
 
