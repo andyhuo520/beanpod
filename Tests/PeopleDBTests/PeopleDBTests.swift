@@ -336,6 +336,20 @@ final class PeopleDBTests: XCTestCase {
         XCTAssertTrue(try db.pendingMergeLogs().isEmpty)
     }
 
+    func testUndoMergeRestoresNilLastMetAt() throws {
+        let db = try openDB()
+        let primary = try db.createPerson(displayName: "主卡", status: .confirmed)
+        let secondary = try db.createPerson(displayName: "", status: .pending)
+        // 主卡从未见过面；合并取次卡时间，撤销后必须精确还原成 NULL。
+        XCTAssertNil(try db.person(id: primary.id)?.lastMetAt)
+        try db.setLastMet(id: secondary.id, Date(timeIntervalSince1970: 3_000))
+        let log = try db.mergePersons(primary: primary.id, secondary: secondary.id)
+        XCTAssertNotNil(try db.person(id: primary.id)?.lastMetAt)
+        try db.undoMerge(logID: log)
+        XCTAssertNil(try db.person(id: primary.id)?.lastMetAt)
+        XCTAssertNotNil(try db.person(id: secondary.id))
+    }
+
     func testPersonIDPrefersManualAttribution() throws {
         let db = try openDB()
         let auto = try db.createPerson(displayName: "", status: .pending)

@@ -40,6 +40,8 @@ actor SpeakerEngine {
         var start: TimeInterval
         var end: TimeInterval
         var speaker: Int
+        /// 通过 `.speakerCard` 声学门控后的真实质量分；精选代表原声时用。
+        var qualityScore: Double = 1.0
         var duration: TimeInterval { end - start }
     }
 
@@ -102,12 +104,12 @@ actor SpeakerEngine {
         vad.reset()
         var regions: [Range<Int>] = []
         func drain() {
+            // sherpa-onnx 在静音收尾或 flush() 后才把语音段压入队列，此时 isSpeechDetected() 已经是 false；
+            // 凡 front() 读出的段都是有效语音段，不能再用这个标志过滤，否则整段语音会被丢光。
             while !vad.isEmpty() {
                 let seg = vad.front()
-                if vad.isSpeechDetected() {
-                    let pad = Int(padSeconds * 16000)
-                    regions.append(max(0, seg.start - pad)..<min(samples.count, seg.start + seg.n + pad))
-                }
+                let pad = Int(padSeconds * 16000)
+                regions.append(max(0, seg.start - pad)..<min(samples.count, seg.start + seg.n + pad))
                 vad.pop()
             }
         }
@@ -344,7 +346,8 @@ actor SpeakerEngine {
                 pyannote: sherpaOnnxOfflineSpeakerSegmentationPyannoteModelConfig(model: segmentation.path),
                 numThreads: numThreads),
             embedding: sherpaOnnxSpeakerEmbeddingExtractorConfig(model: embedding.path, numThreads: numThreads),
-            clustering: sherpaOnnxFastClusteringConfig(numClusters: numClusters, threshold: threshold))
+            clustering: sherpaOnnxFastClusteringConfig(numClusters: numClusters, threshold: threshold),
+            minDurationOn: 0.6, minDurationOff: 0.5)
         let d = SherpaOnnxOfflineSpeakerDiarizationWrapper(config: &cfg)
         diarizer = d
         diarizerSegModel = segmentation
@@ -373,7 +376,9 @@ actor SpeakerEngine {
     ///   - segments: diarize 的结果
     ///   - embeddingModel: 声纹模型文件名
     ///   - minDuration: 最短有效语音时长（秒）
-    func embeddings(for samples: [Float], segments: [DiarizedSegment], embeddingModel: String = SpeakerEngine.embeddingCAMPPName, minDuration: TimeInterval = 1.2, minRMS: Float = 0.0015) -> [Embedding] {
+    func embeddings(for samples: [Float], segments: [DiarizedSegment], profile: RecordingAudioProfile? = nil,
+                    embeddingModel: String = SpeakerEngine.embeddingCAMPPName,
+                    minDuration: TimeInterval = 1.2, minRMS: Float = 0.0015) -> [Embedding] {
         let modelURL = Self.modelFile(embeddingModel)
         guard FileManager.default.fileExists(atPath: modelURL.path) else { return [] }
 
@@ -389,14 +394,16 @@ actor SpeakerEngine {
             guard hi - lo > rate / 4 else { continue }
             let piece = Array(samples[lo..<hi])
             guard Self.rms(piece) > minRMS else { continue }
-            // 第二关声学门控：≥1 秒的片段先过 .asr 档，纯噪声/极低音量不给建卡也不做匹配。
-            if piece.count >= 16_000, !SpeechQuality.passes(piece, gate: .asr) { continue }
+            // 第二关声学门控：用建卡档 + 全篇参考电平，纯噪声/远场轻声不给建卡也不做匹配。
+            let quality = SpeechQuality.assess(piece, gate: .speakerCard, profile: profile)
+            guard quality.passes else { continue }
             let stream = ex.createStream()
             stream.acceptWaveform(samples: piece, sampleRate: rate)
             stream.inputFinished()
             let vector = ex.compute(stream: stream)
             guard !vector.isEmpty else { continue }
-            out.append(Embedding(vector: vector, start: seg.start, end: seg.end, speaker: seg.speaker))
+            out.append(Embedding(vector: vector, start: seg.start, end: seg.end, speaker: seg.speaker,
+                                 qualityScore: quality.qualityScore))
         }
         return out
     }

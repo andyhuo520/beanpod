@@ -974,11 +974,11 @@ extension BeanStore {
 
     /// 这一段里有没有人说话。安静的房间也有底噪，模型在纯底噪上会凭空编出「啊」「嗯」。
     /// 判断方法：最响的那部分要明显比最安静的那部分响，而且绝对音量够大。
-    nonisolated static func hasSpeech(_ samples: [Float]) -> Bool {
+    nonisolated static func hasSpeech(_ samples: [Float], profile: RecordingAudioProfile? = nil) -> Bool {
         let frame = 320, count = samples.count / frame
         guard count >= 10 else { return false }
-        // ≥1 秒的片段先过纯声学门控；短片段仍用下面的能量比例，避免误杀单字回答。
-        if samples.count >= 16_000, !SpeechQuality.passes(samples, gate: .asr) { return false }
+        // 有全篇参考电平时用它判断；短片段仍用下面的能量比例，避免误杀单字回答。
+        if samples.count >= 16_000, !SpeechQuality.passes(samples, gate: .asr, profile: profile) { return false }
         var energy = [Float](repeating: 0, count: count)
         for i in 0..<count {
             var e: Float = 0

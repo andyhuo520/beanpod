@@ -36,5 +36,14 @@ final class SpeechIntelligibilityTests: XCTestCase {
         XCTAssertEqual(picked[0].startMs, 40_000)   // 质量分高的优先
         XCTAssertTrue(picked.allSatisfy { $0.seconds >= 4 })
         XCTAssertTrue(StrangerClips.representative([items[0]]).isEmpty)
+
+        // 不足 3 段时从其余 ≥4 字的片段按质量补齐，仍不碰 0 字段。
+        let filled = StrangerClips.representative([
+            .init(start: 0, end: 20, vector: vector, effectiveChars: 20, quality: 0.5),   // 字速低
+            .init(start: 30, end: 38, vector: vector, effectiveChars: 20, quality: 0.8),   // 理想
+            .init(start: 50, end: 80, vector: vector, effectiveChars: 0, quality: 1.0),    // 噪声
+        ])
+        XCTAssertEqual(filled.count, 2)
+        XCTAssertEqual(filled.map(\.startMs), [30_000, 0])
     }
 }

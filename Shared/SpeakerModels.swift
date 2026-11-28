@@ -59,7 +59,7 @@ nonisolated enum SpeakerModels {
         sha256: "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28",
         allowedSources: [.huggingface, .hfMirror])
 
-    /// 首选模型集合：分割 + CAM++。用户点「下载」时一次性装这两份。
-    /// VAD 是可选的补充件，不能阻塞只有旧两件套的用户（speakerPipelineReady 保持原判定）。
-    static let defaults: [ModelFile] = [segmentation, embeddingCAMPP]
+    /// 新用户一次下齐：VAD + 分割 + CAM++（约 36 MB）。
+    /// 老用户仍可只装两件套：speakerPipelineReady 只检查分割 + 声纹，设置页另有 1.8 MB 补下按钮。
+    static let defaults: [ModelFile] = [sileroVAD, segmentation, embeddingCAMPP]
 }

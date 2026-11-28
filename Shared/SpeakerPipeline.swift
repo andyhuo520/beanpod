@@ -106,8 +106,10 @@ extension BeanStore {
         }
         guard !diar.isEmpty else { throw SpeakerPipelineError.noSpeakerSegments }
 
+        // 短音频用内存采样，长音频走磁盘抽样；全篇参考电平让相对响度门控对远场轻声也生效。
+        let profile = samples.map { SpeechQuality.profile($0) } ?? SpeechQuality.profile(url: url)
         // 顺序：分人 + 声纹（过质量门控）→ 释放 ONNX → QwenASR → 用转写结果回筛 → 匹配与写库。
-        let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar)
+        let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
 
         var segments: [Segment] = []
@@ -123,7 +125,7 @@ extension BeanStore {
             let piece: [Float]
             if let source { piece = source.samples(in: run.start..<end) }
             else { piece = Array(samples![run.start..<end]) }
-            guard Self.hasSpeech(piece) else { continue }
+            guard Self.hasSpeech(piece, profile: profile) else { continue }
             if end - run.start <= 15 * rate {
                 let text = try await QwenASR.shared.transcribe(samples: piece, serverPath: server)
                 if !text.isEmpty, !Self.isFiller(text) {
@@ -165,7 +167,8 @@ extension BeanStore {
             if let loaded { diar = await SpeakerEngine.shared.diarize(samples: loaded) } else { diar = [] }
         }
         guard !diar.isEmpty else { return }
-        let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar)
+        let profile = samples.map { SpeechQuality.profile($0) } ?? SpeechQuality.profile(url: url)
+        let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
 
         let whole = segments.count == 1 && segments[0].start == 0
@@ -192,9 +195,10 @@ extension BeanStore {
 
     /// 第一步：分人结果上提声纹（过声学质量门控），此后再释放 ONNX 引擎。
     private func extractEmbeddings(samples: [Float]?, source: WindowedAudioSource?,
-                                   diar: [SpeakerEngine.DiarizedSegment]) async -> [SpeakerEngine.Embedding] {
-        if let source { return await embeddingsFromSource(source, diar: diar) }
-        if let samples { return await SpeakerEngine.shared.embeddings(for: samples, segments: diar) }
+                                   diar: [SpeakerEngine.DiarizedSegment],
+                                   profile: RecordingAudioProfile?) async -> [SpeakerEngine.Embedding] {
+        if let source { return await embeddingsFromSource(source, diar: diar, profile: profile) }
+        if let samples { return await SpeakerEngine.shared.embeddings(for: samples, segments: diar, profile: profile) }
         return []
     }
 
@@ -228,13 +232,14 @@ extension BeanStore {
     }
 
     /// 逐段按需读窗提声纹：每段算完就释放，整条 4.5h 录音不会同时驻留 1 GB PCM。
-    private func embeddingsFromSource(_ source: WindowedAudioSource, diar: [SpeakerEngine.DiarizedSegment]) async -> [SpeakerEngine.Embedding] {
+    private func embeddingsFromSource(_ source: WindowedAudioSource, diar: [SpeakerEngine.DiarizedSegment],
+                                      profile: RecordingAudioProfile?) async -> [SpeakerEngine.Embedding] {
         var out: [SpeakerEngine.Embedding] = []
         for seg in diar where !seg.overlap && seg.end - seg.start >= 1.2 {
             let piece = source.samples(in: Int(seg.start * 16000)..<Int(seg.end * 16000))
             guard piece.count >= 16000 / 4 else { continue }
             let local = SpeakerEngine.DiarizedSegment(start: 0, end: Double(piece.count) / 16000, speaker: seg.speaker)
-            for var e in await SpeakerEngine.shared.embeddings(for: piece, segments: [local]) {
+            for var e in await SpeakerEngine.shared.embeddings(for: piece, segments: [local], profile: profile) {
                 e.start = seg.start; e.end = seg.end
                 out.append(e)
             }
@@ -298,12 +303,13 @@ extension BeanStore {
         if let stats, !stats.qualifies { return nil }
         let sec = stats?.effectiveSeconds ?? embs.map(\.duration).reduce(0, +)
         guard sec > 0 else { return nil }
-        let mine = segments.filter { $0.speaker == spk }
-        let candidates = mine.map { seg -> StrangerClips.Candidate in
-            let vector = embs.min { abs($0.start - seg.start) < abs($1.start - seg.start) }?.vector ?? []
-            return StrangerClips.Candidate(start: seg.start, end: seg.end ?? seg.start + 1, vector: vector,
-                                           effectiveChars: SpeechIntelligibility.effectiveCharCount(seg.text),
-                                           quality: 1)
+        // 只从通过声学门控的 emb 出发，按区间交集关联转写句，带入真实质量分与精确向量。
+        let candidates = embs.map { emb -> StrangerClips.Candidate in
+            let chars = segments.filter { seg in
+                seg.speaker == spk && seg.start < emb.end && (seg.end ?? seg.start + 0.3) > emb.start
+            }.reduce(0) { $0 + SpeechIntelligibility.effectiveCharCount($1.text) }
+            return StrangerClips.Candidate(start: emb.start, end: emb.end, vector: emb.vector,
+                                           effectiveChars: chars, quality: emb.qualityScore)
         }
         return StrangerCandidate(localSpeaker: spk, seconds: sec,
                                  clips: StrangerClips.representative(candidates), channel: channel)

@@ -851,7 +851,8 @@ nonisolated final class PeopleDB {
             try update("UPDATE voice_samples SET person_id=? WHERE person_id=?;", args: [primary.uuidString, secondary.uuidString])
             // 并入已确认主卡：次卡已核实的样本升格为已确认，主卡的「上次见面」取两者较新的时间。
             if primaryPerson.status == .confirmed {
-                try update("UPDATE voice_samples SET confirmed=1 WHERE person_id=?;", args: [primary.uuidString])
+                // 只升格这次从次卡并进来的样本，不误改主卡原本未确认的样本。
+                for id in promoted { try update("UPDATE voice_samples SET confirmed=1 WHERE id=?;", args: [id.uuidString]) }
                 if let newer = [primaryPerson.lastMetAt, sec.lastMetAt].compactMap({ $0 }).max() {
                     try update("UPDATE persons SET last_met_at=? WHERE id=?;", args: [String(newer.timeIntervalSince1970), primary.uuidString])
                 }
@@ -882,7 +883,7 @@ nonisolated final class PeopleDB {
             }
             if let lm = snap.primaryOldLastMetAt {
                 try update("UPDATE persons SET last_met_at=? WHERE id=?;", args: [String(lm), snap.primary.uuidString])
-            } else if snap.primaryHadLastMetAt == true {
+            } else if snap.primaryHadLastMetAt == false {
                 try update("UPDATE persons SET last_met_at=NULL WHERE id=?;", args: [snap.primary.uuidString])
             }
             if let key = snap.primaryOldAvatarKey {

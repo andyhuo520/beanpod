@@ -1,4 +1,5 @@
 import Accelerate
+import AVFoundation
 import Foundation
 
 /// 一段录音全篇的参考电平。只依赖 Foundation + Accelerate，可在 Mac/iPhone/测试中复用。
@@ -42,6 +43,42 @@ nonisolated enum SpeechQuality {
             noiseFloor: percentile(rms, 0.20),
             refP90: percentile(rms.filter { $0 > activeFloor }, 0.90),
             frameCount: rms.count)
+    }
+
+    /// 长录音按 framePosition 分块抽样读盘算参考电平，绝不整段载入内存（4.5h 仅留抽样帧 RMS）。
+    static func profile(url: URL, maxFrames: Int = 15_000) -> RecordingAudioProfile? {
+        guard let file = try? AVAudioFile(forReading: url),
+              file.processingFormat.sampleRate == 16_000, file.processingFormat.channelCount == 1,
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 16_000 * 30),
+              let channel = buffer.floatChannelData else { return nil }
+        let totalFrames = Int(file.length) / frameSamples
+        guard totalFrames > 0 else { return nil }
+        let strideFrames = max(1, (totalFrames + maxFrames - 1) / maxFrames)
+        var rms: [Float] = []
+        rms.reserveCapacity(min(totalFrames, maxFrames))
+        var baseSample = 0
+        while file.framePosition < file.length {
+            buffer.frameLength = 0
+            do { try file.read(into: buffer) } catch { break }
+            let n = Int(buffer.frameLength)
+            guard n > 0 else { break }
+            var cursor = baseSample
+            while cursor + frameSamples <= baseSample + n {
+                let globalFrame = cursor / frameSamples
+                if globalFrame % strideFrames == 0 {
+                    let lo = cursor - baseSample
+                    var sum: Float = 0
+                    for i in lo..<(lo + frameSamples) { let v = channel[0][i]; sum += v * v }
+                    rms.append((sum / Float(frameSamples)).squareRoot())
+                }
+                cursor += frameSamples
+            }
+            baseSample += n
+        }
+        guard !rms.isEmpty else { return nil }
+        return RecordingAudioProfile(noiseFloor: percentile(rms, 0.20),
+                                     refP90: percentile(rms.filter { $0 > activeFloor }, 0.90),
+                                     frameCount: rms.count)
     }
 
     /// 两档门控。profile 为空时按当前片段自己算参考（短片段、单测友好）。
@@ -118,54 +155,59 @@ nonisolated enum SpeechQuality {
         return sorted[i]
     }
 
-    /// 256 点 Hann FFT：300–3400 Hz 的频谱平坦度与 >3400 Hz 的能量占比。抽样最多 32 帧。
+    /// 256 点 Hann FFT 的**功率谱**：300–3400 Hz 平坦度与 >3400 Hz 功率占比。
+    /// bin 0 的实部是 DC、虚部是 Nyquist：DC 不计入低频，Nyquist 计入高频。优先取活跃帧，最多 32 帧。
     private static func spectral(_ samples: [Float]) -> (flatness: Float, highBandRatio: Float) {
         let frames = samples.count / fftSize
         guard frames > 0 else { return (0, 0) }
-        let step = max(1, frames / 32)
+        let active = (0..<frames).filter { rmsOf(samples, ($0 * fftSize)..<(($0 + 1) * fftSize)) > activeFloor }
+        let pool = active.isEmpty ? Array(0..<frames) : active
+        let step = max(1, pool.count / 32)
+        let chosen = stride(from: 0, to: pool.count, by: step).map { pool[$0] }
+
         let log2n = vDSP_Length(log2(Double(fftSize)))
         guard let setup = vDSP_create_fftsetup(log2n, FFTDirection(kFFTDirection_Forward)) else { return (0, 0) }
         defer { vDSP_destroy_fftsetup(setup) }
         var window = [Float](repeating: 0, count: fftSize)
         vDSP_hann_window(&window, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
-        var real = [Float](repeating: 0, count: fftSize / 2)
-        var imag = [Float](repeating: 0, count: fftSize / 2)
-        var magnitudes = [Float](repeating: 0, count: fftSize / 2)
         var flatSum: Float = 0, flatCount: Float = 0, highSum: Float = 0, totalSum: Float = 0
+        let bins = fftSize / 2
+        let binHz = 16_000.0 / Double(fftSize)
+        let lo = max(1, Int((300.0 / binHz).rounded()))       // 从 1 起，跳过 DC
+        let hi = min(bins - 1, Int((3400.0 / binHz).rounded()))
 
-        for f in stride(from: 0, to: frames, by: step) {
+        for f in chosen {
             let base = f * fftSize
             var frame = [Float](repeating: 0, count: fftSize)
             for i in 0..<fftSize { frame[i] = samples[base + i] * window[i] }
+            var real = [Float](repeating: 0, count: bins)
+            var imag = [Float](repeating: 0, count: bins)
             real.withUnsafeMutableBufferPointer { r in
                 imag.withUnsafeMutableBufferPointer { im in
                     var complex = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
                     frame.withUnsafeBytes { raw in
                         guard let src = raw.baseAddress?.assumingMemoryBound(to: DSPComplex.self) else { return }
-                        vDSP_ctoz(src, 2, &complex, 1, vDSP_Length(fftSize / 2))
+                        vDSP_ctoz(src, 2, &complex, 1, vDSP_Length(bins))
                     }
                     vDSP_fft_zrip(setup, &complex, 1, log2n, FFTDirection(kFFTDirection_Forward))
                 }
             }
-            // 幅值从 SplitComplex 的实部/虚部直接取。
-            for i in 0..<fftSize / 2 {
-                let mag = (real[i] * real[i] + imag[i] * imag[i]).squareRoot()
-                magnitudes[i] = mag
-            }
-            let binHz = 16_000.0 / Double(fftSize)
-            let lo = Int((300.0 / binHz).rounded()), hi = min(magnitudes.count - 1, Int((3400.0 / binHz).rounded()))
+            var power = [Float](repeating: 0, count: bins)
+            power[0] = real[0] * real[0]                       // DC，排除
+            for i in 1..<bins { power[i] = real[i] * real[i] + imag[i] * imag[i] }
+            let nyquist = imag[0] * imag[0]                    // Nyquist，计入高频
             guard hi > lo else { continue }
             var sum: Float = 0, logSum: Float = 0
             for i in lo...hi {
-                let m = max(magnitudes[i], 1e-8)
-                sum += m; logSum += logf(m)
+                let p = max(power[i], 1e-12)
+                sum += p; logSum += logf(p)
             }
             let geo = expf(logSum / Float(hi - lo + 1))
-            flatSum += geo / max(sum / Float(hi - lo + 1), 1e-8)
+            flatSum += geo / max(sum / Float(hi - lo + 1), 1e-12)
             flatCount += 1
-            let speechBand = (0..<lo).reduce(Float(0)) { $0 + magnitudes[$1] }
-            let highBand = (hi + 1..<magnitudes.count).reduce(Float(0)) { $0 + magnitudes[$1] }
-            totalSum += speechBand + highBand + sum
+            let lowBand = (1..<lo).reduce(Float(0)) { $0 + power[$1] }
+            let highBand = nyquist + (hi + 1..<bins).reduce(Float(0)) { $0 + power[$1] }
+            totalSum += lowBand + sum + highBand
             highSum += highBand
         }
         return (flatCount > 0 ? flatSum / flatCount : 0, totalSum > 0 ? highSum / totalSum : 0)

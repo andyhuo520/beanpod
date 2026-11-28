@@ -466,7 +466,7 @@ private struct ModelsPane: View {
                       ok: store.speakerModelsReady,
                       status: store.speakerModelsReady ? String(localized: "已就绪") : String(localized: "还差一步")) {
                 downloadView(store.speakerJob, ready: store.speakerModelsReady,
-                             readyText: String(localized: "已下载 · 约 34 MB"), size: String(localized: "约 34 MB")) { store.downloadSpeakerModels() }
+                             readyText: String(localized: "已下载 · 约 36 MB"), size: String(localized: "约 36 MB")) { store.downloadSpeakerModels() }
                 Text(store.speakerModelsReady
                      ? "分人、认声纹都在这台 Mac 上跑，声音不会上传。"
                      : "下载后，「人物」才能自动认出老朋友、按人整理谁说过什么。")

@@ -55,6 +55,38 @@ final class SpeechQualityTests: XCTestCase {
         XCTAssertTrue(SpeechQuality.passes(samples, gate: .asr))
     }
 
+    /// 拟真人声：多阶谐波 + 0.3% 功率的辅音高频，不应被当成宽带噪声误杀。
+    func testHarmonicVoiceWithTinyConsonantEnergyPasses() {
+        let n = rate * 6
+        let samples = (0..<n).map { i -> Float in
+            let t = Double(i) / Double(rate)
+            let envelope: Float = (t.truncatingRemainder(dividingBy: 1.2) < 0.8) ? 1 : 0.03
+            var v = 0.0
+            for (harmonic, amplitude) in [(1, 0.5), (2, 0.25), (3, 0.16), (4, 0.10), (6, 0.06)] {
+                v += amplitude * sin(t * 2 * .pi * 150 * Double(harmonic))
+            }
+            // 高频辅音功率约占 0.3%：幅度 ≈ sqrt(0.003) × 主幅度。
+            v += 0.028 * sin(t * 2 * .pi * 5_200)
+            return Float(v) * envelope
+        }
+        let profile = SpeechQuality.profile(samples)
+        let asr = SpeechQuality.assess(samples, gate: .asr, profile: profile)
+        XCTAssertTrue(asr.passes, asr.reasons.joined(separator: ","))
+        XCTAssertTrue(SpeechQuality.passes(samples, gate: .speakerCard, profile: profile))
+    }
+
+    /// 比主声低 -24 dB 的远场人声：两档门控都要拒绝。
+    func testFarFieldVoice24dBQuieterIsRejected() {
+        let main = speech(seconds: 6, amplitude: 0.4)
+        let profile = SpeechQuality.profile(main)
+        let factor = pow(10, -24.0 / 20.0)
+        let quiet = main.map { $0 * Float(factor) }
+        let card = SpeechQuality.assess(quiet, gate: .speakerCard, profile: profile)
+        let asr = SpeechQuality.assess(quiet, gate: .asr, profile: profile)
+        XCTAssertFalse(card.passes)
+        XCTAssertFalse(asr.passes)
+    }
+
     /// 整篇都录得轻（refP90 < 0.06）时不做相对主声裁剪，轻声对话照常放行。
     func testQuietRecordingIsNotCutByRelativeGate() {
         let samples = speech(seconds: 4, amplitude: 0.03)

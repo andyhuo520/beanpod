@@ -32,16 +32,23 @@ nonisolated enum StrangerClips {
         var vector: [Float]
         var effectiveChars: Int
         var quality: Double
+        var charRate: Double { Double(effectiveChars) / max(1, end - start) }
     }
 
-    /// 精选：≥4 字、4–12 秒、质量分高的优先；没有合格段时宁可返回空数组。
+    /// 精选：先挑「≥4 字 + 字速≥1.5 + 4–12 秒 + 高质量」的前 3 段；不足则从其余 ≥4 字段按质量补齐。
+    /// 0 字噪声段永不入选。
     static func representative(_ items: [Candidate], limit: Int = maxCount) -> [StrangerCandidate.Clip] {
-        items.filter { $0.effectiveChars >= 4 && $0.end - $0.start >= 4 && $0.end - $0.start <= 12 }
-            .sorted {
-                if $0.quality != $1.quality { return $0.quality > $1.quality }
-                return ($0.end - $0.start) > ($1.end - $1.start)
-            }
-            .prefix(max(limit, 0))
+        func eligible(_ c: Candidate) -> Bool { c.effectiveChars >= 4 }
+        func ideal(_ c: Candidate) -> Bool {
+            eligible(c) && c.charRate >= 1.5 && c.end - c.start >= 4 && c.end - c.start <= 12
+        }
+        func byQuality(_ a: Candidate, _ b: Candidate) -> Bool {
+            if a.quality != b.quality { return a.quality > b.quality }
+            return (a.end - a.start) > (b.end - b.start)
+        }
+        let first = items.filter(ideal).sorted(by: byQuality)
+        let fill = items.filter { eligible($0) && !ideal($0) }.sorted(by: byQuality)
+        return Array((first + fill).prefix(max(limit, 0)))
             .map { StrangerCandidate.Clip(startMs: Int($0.start * 1000), endMs: Int($0.end * 1000), vector: $0.vector) }
     }
 
