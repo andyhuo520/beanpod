@@ -25,7 +25,7 @@ targets:
   BeanPod:
     type: application
     platform: macOS
-    sources: [App, Shared, Shared/AvatarArt]
+    sources: [App, Shared]
     dependencies:
       - package: BeanKit
       - package: sherpa-onnx
@@ -110,6 +110,7 @@ targets:
       - Shared/SpeakerMatching.swift
       - Shared/SpeakerRules.swift
       - Shared/SpeechQuality.swift
+      - Shared/AvatarImageEncoder.swift
       - Tests/PeopleDBTests
     settings:
       base:
@@ -120,7 +121,7 @@ targets:
   BeanPodMobile:
     type: application
     platform: iOS
-    sources: [Shared, Mobile, Shared/AvatarArt]
+    sources: [Shared, Mobile]
     dependencies:
       - package: BeanKit
     info:

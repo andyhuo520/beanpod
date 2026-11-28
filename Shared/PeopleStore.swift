@@ -1,10 +1,5 @@
 import CryptoKit
 import Foundation
-#if os(macOS)
-import AppKit
-import ImageIO
-import UniformTypeIdentifiers
-#endif
 
 /// 人物库与录音库的桥接：把跨录音的人物身份投影回 `Recording.people` / `Recording.speakers`，
 /// 让纪要页底栏人物芯片、知识库人物筛选、Markdown 导出与 CLI/MCP 无需兼容层即可生效。
@@ -267,59 +262,15 @@ extension BeanStore {
     }
 
     #if os(macOS)
-    /// PNG/JPG/HEIC/WebP → 居中裁 256×256 JPEG(0.85)，原子写入受管目录；原图与 library.json 不动。
+    /// PNG/JPG/HEIC/WebP → 受管 256×256 JPEG(0.85)；原图与 library.json 不动。
     @discardableResult
     func importPersonAvatar(personID: UUID, url: URL) -> Bool {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            peopleError = String(localized: "这张图片打不开，换一张 PNG / JPG / HEIC 试试。")
-            return false
-        }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 256,
-        ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            peopleError = String(localized: "这张图片读不出内容，换一张试试。")
-            return false
-        }
-        let side = 256
-        let space = cg.colorSpace ?? CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
-                                  bytesPerRow: 0, space: space,
-                                  bitmapInfo: cg.alphaInfo.rawValue) else {
-            peopleError = String(localized: "图片处理失败，换一张试试。")
-            return false
-        }
-        let w = CGFloat(cg.width), h = CGFloat(cg.height)
-        let cropSide = min(w, h)
-        guard let cropped = cg.cropping(to: CGRect(x: (w - cropSide) / 2, y: (h - cropSide) / 2,
-                                                   width: cropSide, height: cropSide)) else { return false }
-        ctx.interpolationQuality = .high
-        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: side, height: side))
-        guard let squared = ctx.makeImage() else { return false }
-
         let dir = dataRoot.appendingPathComponent("People/Avatars", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = UUID().uuidString + ".jpg"
-        let temp = dir.appendingPathComponent(name + ".tmp")
         let final = dir.appendingPathComponent(name)
-        guard let dest = CGImageDestinationCreateWithURL(temp as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return false }
-        CGImageDestinationAddImage(dest, squared, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            try? FileManager.default.removeItem(at: temp)
-            peopleError = String(localized: "头像没能保存，磁盘可能满了。")
-            return false
-        }
-        do {
-            if FileManager.default.fileExists(atPath: final.path) {
-                try FileManager.default.replaceItemAt(final, withItemAt: temp)
-            } else {
-                try FileManager.default.moveItem(at: temp, to: final)
-            }
-        } catch {
-            try? FileManager.default.removeItem(at: temp)
-            peopleError = error.localizedDescription
+        guard AvatarImageEncoder.encodeSquareJPEG(from: url, to: final) else {
+            peopleError = String(localized: "这张图片打不开或读不出内容，换一张 PNG / JPG / HEIC 试试。")
             return false
         }
         setPersonAppearance(personID: personID, avatarKey: "file:" + name)

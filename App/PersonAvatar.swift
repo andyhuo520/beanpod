@@ -29,12 +29,18 @@ struct PersonAvatar: View {
                     .font(.system(size: size * 0.42)).foregroundStyle(Theme.warm500)
                 Circle().strokeBorder(Theme.warm400.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
             } else if let image = resolvedImage {
-                // 深色模式下先衬一块暖浅底板，黑白线稿才看得清。
-                Circle().fill(colorScheme == .dark ? Theme.warm100 : color.opacity(0.14))
-                platformImage(image)
-                    .resizable().scaledToFit()
-                    .padding(size * 0.08)
-                Circle().strokeBorder(color.opacity(0.35), lineWidth: 1)
+                if usesLocalPhoto {
+                    // 本地照片直接填满圆形，零内边距，不做暖色衬底。
+                    platformImage(image).resizable().scaledToFill()
+                        .frame(width: size, height: size).clipped()
+                } else {
+                    // 透明线稿预设：深色模式衬暖浅底板，留一圈边距才看得清。
+                    Circle().fill(colorScheme == .dark ? Theme.warm100 : color.opacity(0.14))
+                    platformImage(image)
+                        .resizable().scaledToFit()
+                        .padding(size * 0.08)
+                    Circle().strokeBorder(color.opacity(0.35), lineWidth: 1)
+                }
             } else {
                 Circle().fill(color.opacity(0.14))
                 Text(person.isMe ? "我" : String((person.displayName.isEmpty ? "?" : person.displayName).prefix(1)))
@@ -53,6 +59,8 @@ struct PersonAvatar: View {
         return Image(uiImage: image)
         #endif
     }
+
+    private var usesLocalPhoto: Bool { person.avatarKey.hasPrefix("file:") && resolvedImage != nil }
 
     private var resolvedImage: PlatformImage? {
         if person.avatarKey.hasPrefix("file:") {

@@ -79,9 +79,10 @@ final class Navigator {
         selection = id
     }
     
-    /// 从文字稿回到刚才那位人物。
-    func backToPerson() {
+    /// 从文字稿回到刚才那位人物；原卡被合并时传幸存主卡 id 同步选中。
+    func backToPerson(selecting id: UUID? = nil) {
         route = returnRoute ?? .people
+        if let id { selectedPersonID = id }
         returnRoute = nil
         returnPersonID = nil
     }
@@ -1519,12 +1520,14 @@ struct RecordingDetail: View {
     /// 从人物页跳过来时，顶上留一条「返回某人」。
     @ViewBuilder private var returnBar: some View {
         if nav.returnPersonID != nil, nav.returnRoute == .people {
+            // 原人物已因合并被删：跟着 merge_log 找到幸存主卡；找不到就安全降级。
+            let survivor = nav.returnPersonID.flatMap { survivingPersonID(for: $0) }
+            let survivorName = survivor.flatMap { id in store.people.first(where: { $0.id == id })?.displayName }
             let name = nav.returnPersonID.flatMap { pid in store.people.first(where: { $0.id == pid }) }
                 .map { $0.displayName.isEmpty ? String(localized: "未记名 \($0.strangerLabel)") : $0.displayName }
-                // 原人物已因合并被删：跟着 merge_log 找到幸存主卡；找不到就安全降级。
-                ?? nav.returnPersonID.flatMap { survivingName(for: $0) }
+                ?? survivorName
                 ?? String(localized: "人物")
-            Button { nav.backToPerson() } label: {
+            Button { nav.backToPerson(selecting: survivor) } label: {
                 Label("返回 \(name)", systemImage: "arrow.left")
                     .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.warm700)
                     .padding(.horizontal, 10).padding(.vertical, 5)
@@ -1536,11 +1539,11 @@ struct RecordingDetail: View {
         }
     }
     
-    /// 返回条名字：原卡被合并删掉时从尚未撤销的 merge_log 找幸存主卡。
-    private func survivingName(for pid: UUID) -> String? {
+    /// 返回条选卡：原卡被合并删掉时从尚未撤销的 merge_log 找幸存主卡。
+    private func survivingPersonID(for pid: UUID) -> UUID? {
         guard let db = store.peopleDB, let logs = try? db.pendingMergeLogs(),
               let log = logs.first(where: { $0.secondary == pid }) else { return nil }
-        return store.people.first(where: { $0.id == log.primary })?.displayName
+        return store.people.first(where: { $0.id == log.primary })?.id
     }
 
     /// 人物页带着时间点跳过来：切到文字稿、把目标句交给 TranscriptView 高亮。
@@ -2151,7 +2154,9 @@ struct NotesView: View {
             if !recording.tags.isEmpty || !recording.people.isEmpty {
                 // 人物和标签多的时候一行放不下：换行排，不能挤在一行里把字压成竖排（issue #2）
                 FlowLayout(spacing: 6) {
-                    ForEach(recording.people, id: \.self) { p in personChip(p) }
+                    // 只查一次人物库，禁止在 ForEach 内逐芯片同步查 SQLite。
+                    let names = personIDByName
+                    ForEach(recording.people, id: \.self) { p in personChip(p, ids: names) }
                     ForEach(recording.tags, id: \.self) { t in chip(t, "number") }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2173,13 +2178,23 @@ struct NotesView: View {
         }
     }
 
+    /// 当前录音的人物名 → 人物 id：优先本录音的发言归属，其次无重名歧义的姓名匹配。
+    private var personIDByName: [String: UUID] {
+        var map: [String: UUID] = [:]
+        let utterances = (try? store.peopleDB?.listUtterances(recordingID: recording.id)) ?? []
+        for pid in utterances.compactMap(\.personID) {
+            guard let name = store.people.first(where: { $0.id == pid })?.displayName, !name.isEmpty else { continue }
+            if map[name] == nil { map[name] = pid }
+        }
+        let groups = Dictionary(grouping: store.people.filter { $0.status == .confirmed && !$0.displayName.isEmpty },
+                                by: \.displayName)
+        for (name, group) in groups where group.count == 1 && map[name] == nil { map[name] = group[0].id }
+        return map
+    }
+
     /// 纪要人物芯片：能唯一定位到已确认人物时点一下直达人物页。
-    @ViewBuilder private func personChip(_ text: String) -> some View {
-        let byUtterance = ((try? store.peopleDB?.listUtterances(recordingID: recording.id)) ?? [])
-            .compactMap { $0.personID }
-            .first { pid in store.people.first(where: { $0.id == pid })?.displayName == text }
-        let named = store.people.filter { $0.status == .confirmed && $0.displayName == text }
-        let pid = byUtterance ?? (named.count == 1 ? named.first?.id : nil)
+    @ViewBuilder private func personChip(_ text: String, ids: [String: UUID]) -> some View {
+        let pid = ids[text]
         if let pid {
             Button { nav.openPerson(pid) } label: { chip(text, "person.fill") }
                 .buttonStyle(.plain).help("打开「\(text)」的人物页")
@@ -2667,7 +2682,7 @@ var targetSpeaker: Int? = nil
             Text("这句是谁说的").font(.headline)
             if let bound, let name = boundName {
                 Button { nav.openPerson(bound.id); speakerPickerTarget = nil } label: {
-                    Label("查看「\(name)」", systemImage: "arrow.up.right.person")
+                    Label("查看「\(name)」", systemImage: "person.crop.circle")
                 }
                 .buttonStyle(.plain).foregroundStyle(Theme.accent)
             }

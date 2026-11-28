@@ -263,6 +263,8 @@ struct PeopleView: View {
     }
 
     @ViewBuilder private func avatarPopover(_ p: Person) -> some View {
+        // 每次重画都从库状态读最新值：选完预设立刻改色不会用旧 avatarKey 覆盖回去。
+        let live = store.people.first(where: { $0.id == p.id }) ?? p
         VStack(alignment: .leading, spacing: 10) {
             Text("选头像").font(.headline)
             HStack(spacing: 8) {
@@ -275,7 +277,7 @@ struct PeopleView: View {
                     panel.begin { reply in
                         guard reply == .OK, let url = panel.url else { return }
                         Task { @MainActor in
-                            if !store.importPersonAvatar(personID: p.id, url: url) {
+                            if !store.importPersonAvatar(personID: live.id, url: url) {
                                 store.notice = store.peopleError ?? String(localized: "这张图片打不开")
                             }
                         }
@@ -283,10 +285,17 @@ struct PeopleView: View {
                 } label: { Label("本地照片…", systemImage: "photo") }
                 .buttonStyle(.bordered)
                 #endif
-                Button("恢复默认") { store.setPersonAppearance(personID: p.id, avatarKey: "") }
-                    .buttonStyle(.bordered)
-                Button("首字母") { store.setPersonAppearance(personID: p.id, avatarKey: "initial") }
-                    .buttonStyle(.bordered)
+                if !live.avatarKey.isEmpty {
+                    Button("恢复默认") { store.setPersonAppearance(personID: live.id, avatarKey: "") }
+                        .buttonStyle(.bordered)
+                }
+                Button {
+                    store.setPersonAppearance(personID: live.id, avatarKey: "initial")
+                } label: {
+                    Text("首字母").padding(.horizontal, 4)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.accent, lineWidth: live.avatarKey == "initial" ? 2 : 0))
+                }
+                .buttonStyle(.bordered)
             }
             Divider()
             Text("预设线稿 · DiceBear Notionists（CC0）").font(.caption).foregroundStyle(.secondary)
@@ -294,8 +303,10 @@ struct PeopleView: View {
                 HStack(spacing: 8) {
                     ForEach(0..<4, id: \.self) { col in
                         let n = row * 4 + col + 1
-                        Button { store.setPersonAppearance(personID: p.id, avatarKey: "preset:\(n)") } label: {
-                            presetAvatar(p, n)
+                        let selected = live.avatarKey == "preset:\(n)"
+                        Button { store.setPersonAppearance(personID: live.id, avatarKey: "preset:\(n)") } label: {
+                            presetAvatar(live, n)
+                                .overlay(Circle().strokeBorder(Theme.accent, lineWidth: selected ? 2 : 0))
                         }
                         .buttonStyle(.plain)
                     }
@@ -306,10 +317,10 @@ struct PeopleView: View {
             HStack(spacing: 8) {
                 ForEach(0..<Theme.speakers.count, id: \.self) { i in
                     Button {
-                        store.setPersonAppearance(personID: p.id, avatarKey: p.avatarKey, colorIndex: i)
+                        store.setPersonAppearance(personID: live.id, avatarKey: live.avatarKey, colorIndex: i)
                     } label: {
                         Circle().fill(Theme.speakers[i]).frame(width: 20, height: 20)
-                            .overlay(Circle().strokeBorder(.primary.opacity(p.colorIndex == i ? 0.7 : 0), lineWidth: 2))
+                            .overlay(Circle().strokeBorder(Theme.accent, lineWidth: live.colorIndex == i ? 2 : 0))
                     }
                     .buttonStyle(.plain)
                 }
@@ -320,11 +331,23 @@ struct PeopleView: View {
 
     private func header(_ p: Person) -> some View {
         HStack(alignment: .center, spacing: 14) {
-            Button { avatarPicker = p } label: { PersonAvatar(person: p, size: 56) }
+            if p.status == .confirmed {
+                Button { avatarPicker = p } label: {
+                    ZStack(alignment: .bottomTrailing) {
+                        PersonAvatar(person: p, size: 56)
+                        Image(systemName: "camera.circle.fill")
+                            .font(.system(size: 16)).foregroundStyle(Theme.accent)
+                            .background(Circle().fill(Theme.surface))
+                            .offset(x: 2, y: 2)
+                    }
+                }
                 .buttonStyle(.plain).help("更换头像")
                 .popover(isPresented: Binding(get: { avatarPicker?.id == p.id }, set: { if !$0 { avatarPicker = nil } })) {
                     avatarPopover(p).frame(width: 268)
                 }
+            } else {
+                PersonAvatar(person: p, size: 56)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 if p.status == .confirmed, !p.isMe {
                     RenameField(initial: p.displayName, id: p.id) { name in store.renamePerson(id: p.id, to: name) }
@@ -613,8 +636,24 @@ struct PeopleView: View {
                 .font(.callout).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
+                    // 顶部始终有「我」：已有就并进去，没有就自动建「我」再并。
                     if let me = store.mePerson, me.id != p.id {
                         linkRow(me, "我（我的声音）", secondary: p)
+                    } else if store.mePerson == nil {
+                        Button {
+                            if let meID = store.claimPendingAsMe(personID: p.id) {
+                                linking = nil
+                                selected = meID
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "person.crop.circle.badge.plus").font(.system(size: 20)).foregroundStyle(Theme.accent)
+                                Text("我（我的声音）· 建卡并合并").font(.callout).foregroundStyle(Theme.warm700)
+                                Spacer()
+                            }
+                            .padding(8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                     ForEach(store.confirmedPeople.filter { $0.id != p.id }) { c in
                         linkRow(c, c.displayName, secondary: p)
