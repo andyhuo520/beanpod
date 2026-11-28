@@ -6,6 +6,8 @@ public enum AudioStreamError: Error, Equatable, Sendable {
     case tooShort
     case writeFailed
     case wavTooLarge
+    /// 已经吐出过一些帧之后，底层解码在中途报错。整段音频不可信，不能当完整文件落盘。
+    case truncatedDecode(framesDelivered: Int)
 }
 
 public struct WAVWriteResult: Equatable, Sendable {
@@ -78,14 +80,21 @@ public final class Mono16kStreamReader {
             do {
                 try file.read(into: outBuf, frameCount: toRead)
             } catch {
+                // 已经交付过帧就说明这是中途解码失败，不是正常文件尾：必须让上层回退 ffmpeg，
+                // 不能把半截音频当完整的存下来（X 视频 6m59s / 原片 2h49m 就是这么来的）。
                 if framesDelivered > 0 {
-                    isAtEnd = true
-                    return []
+                    throw AudioStreamError.truncatedDecode(framesDelivered: framesDelivered)
                 }
                 throw AudioStreamError.unreadable
             }
             let count = Int(outBuf.frameLength)
+            // CoreAudio 可能按包边界少返回几帧（不是错误），下一轮会补齐；只有 read 抛错才判截断。
             guard count > 0, let channel = outBuf.floatChannelData else {
+                if file.framePosition < file.length {
+                    throw framesDelivered > 0
+                        ? AudioStreamError.truncatedDecode(framesDelivered: framesDelivered)
+                        : AudioStreamError.unreadable
+                }
                 isAtEnd = true
                 return []
             }
@@ -107,6 +116,7 @@ public final class Mono16kStreamReader {
             outputBuffer.frameLength = 0
             var convError: NSError?
             var readFailed = false
+            var readFailedMidStream = false
             let status = converter.convert(to: outputBuffer, error: &convError) { requestedPackets, outStatus in
                 if self.inputEOF {
                     outStatus.pointee = .endOfStream
@@ -117,8 +127,11 @@ public final class Mono16kStreamReader {
                 do {
                     try self.file.read(into: inputBuffer, frameCount: toRead)
                 } catch {
+                    // AVAudioFile 在真正的文件尾也会抛 eofErr，那是正常结束；只有还没读到声明长度就报错才是截断。
+                    let atNormalEOF = self.file.framePosition >= self.file.length
                     self.inputEOF = true
-                    if self.framesDelivered == 0 { readFailed = true }
+                    readFailed = !atNormalEOF
+                    readFailedMidStream = !atNormalEOF && self.framesDelivered > 0
                     outStatus.pointee = .endOfStream
                     return nil
                 }
@@ -131,11 +144,13 @@ public final class Mono16kStreamReader {
                 return inputBuffer
             }
 
-            if (status == .error || readFailed) && outputBuffer.frameLength == 0 && framesDelivered == 0 {
+            let produced = Int(outputBuffer.frameLength)
+            if readFailedMidStream && framesDelivered + produced > 0 {
+                throw AudioStreamError.truncatedDecode(framesDelivered: framesDelivered + produced)
+            }
+            if (status == .error || readFailed) && produced == 0 && framesDelivered == 0 {
                 throw AudioStreamError.unreadable
             }
-
-            let produced = Int(outputBuffer.frameLength)
             if status == .endOfStream || (inputEOF && produced == 0) {
                 isAtEnd = true
             }
@@ -354,8 +369,11 @@ public enum AudioStream: Sendable {
                 return try writer.finish(minSamples: minSamples)
             } catch let err as AudioStreamError {
                 writer.abort()
-                if err != .tooShort && err != .writeFailed && err != .wavTooLarge {
-                    // fall through to ffmpeg fallback on macOS if available
+                // 中途解码报错（含 truncatedDecode）不能当完整音频落盘，删掉临时文件后走 ffmpeg 全量重解。
+                if case .truncatedDecode = err {
+                    try? FileManager.default.removeItem(at: destURL)
+                } else if err != .tooShort && err != .writeFailed && err != .wavTooLarge {
+                    // CoreAudio 读不了这种编码，同样交给 ffmpeg 兜底
                 } else {
                     throw err
                 }

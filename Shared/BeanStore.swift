@@ -119,15 +119,19 @@ final class BeanStore {
     // 人物（PeopleDB.swift / PeopleStore.swift）：跨录音人物身份的唯一权威源
     /// 打开失败时为 nil，界面降级为手工人物维护，不阻断原有转写/播放。
     @ObservationIgnored var peopleDB: PeopleDB?
-    var people: [Person] = []
+    var people: [Person] = [] { didSet { refreshPeopleVisibilityCache() } }
     var peopleError: String?
+    /// 侧栏计数与人物页待认识列表只读这两个内存缓存，渲染期不再逐卡查 SQLite。
+    @ObservationIgnored var visiblePendingIDs: Set<UUID> = []
+    @ObservationIgnored var pendingPeopleCountCache = 0
+    var pendingPeopleCount: Int { pendingPeopleCountCache }
     #if os(macOS)
     /// 声纹分人后尚未建卡、等场景确定再决定是否升格的新声音（按录音 id 缓存）。
     @ObservationIgnored var pendingStrangerCandidates: [UInt32: [StrangerCandidate]] = [:]
     #endif
 
     // 录音
-    var recordings: [Recording] = []
+    var recordings: [Recording] = [] { didSet { refreshPeopleVisibilityCache() } }
     /// 自己录的（不含从链接导入的素材）。录音页、总览只看这些；素材只在素材库里
     var ownRecordings: [Recording] { recordings.filter { !$0.isMaterial && !$0.isDictation } }
     /// 语音输入记下的（侧栏「语音输入」）。
@@ -136,6 +140,14 @@ final class BeanStore {
     var knowledgeRecordings: [Recording] { settings.dictationInKnowledge ? recordings : recordings.filter { !$0.isDictation } }
     var loadingList = false
     var pull: PullProgress?
+    /// BLE 切片解析/解密在专用串行队列上做，主线程只收合并后的字节与节流的进度。
+    @ObservationIgnored private let pullQueue = DispatchQueue(label: "com.beanpod.pull", qos: .userInitiated)
+    @ObservationIgnored private var lastPullPublish = Date.distantPast
+    @ObservationIgnored private var lastSliceLog = Date.distantPast
+    /// library.json 的后台防抖写盘：主 actor 只做值快照，编码与原子写都在这条队列上。
+    @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.beanpod.library-save", qos: .utility)
+    @ObservationIgnored private var saveWork: DispatchWorkItem?
+    @ObservationIgnored private var saveGeneration: UInt64 = 0
     var queue: [UInt32] = []
     /// 每条录音当前处在流水线的哪一步；不在表里就是空闲。
     var stages: [UInt32: Stage] = [:] { didSet { trackStages(from: oldValue) } }
@@ -152,7 +164,7 @@ final class BeanStore {
     var speakerModelsReady = false
     #endif
     /// 人物库有增删改时加一，界面据此刷新样本数、时间线和资料。
-    var peopleRevision = 0
+    var peopleRevision = 0 { didSet { refreshPeopleVisibilityCache() } }
     var modelDownload: Double? { asrJob?.fraction }
     var llmDownload: Double? { llmJob?.fraction }
     /// 正在保存或下载画面的素材（VideoKeep.swift）。
@@ -348,7 +360,10 @@ final class BeanStore {
             installCLI()
             if settings.httpMCPEnabled { startMCPServer() }
             mcpTerminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.stopMCPServer() }
+                MainActor.assumeIsolated {
+                    self?.stopMCPServer()
+                    self?.flushLibrarySync()   // 300 ms 防抖窗口内的修改也在退出前落盘
+                }
             }
         }
         #endif
@@ -822,40 +837,67 @@ final class BeanStore {
             job = j
             if j.encrypted, j.decryptor == nil { failPull(j.id, String(localized: "这条录音是加密的，但密钥没协商成功。请断开重连后再试。")) }
         case (0x1A, 0x08), (0x1A, 0x12):
-            guard var j = job else { return }
-            j.packets += 1
-            if j.packets <= 3 || j.packets % 100 == 0 {
-                addLog("← 切片包 #\(j.packets) 长 \(p.raw.count)：\(p.raw.prefix(40).hex)")
+            guard let j = job else { return }
+            let expectedID = j.id, decryptor = j.decryptor, packet = p
+            // 解析 + AES 解密移出主 actor；只有合并后的字节和节流后的进度回到界面。
+            pullQueue.async { [weak self] in
+                var marks: Set<UInt32> = []
+                var slices: [(offset: Int, bytes: [UInt8])] = []
+                for s in Slice.parse(packet) {
+                    if s.marked { marks.insert(s.sequence) }
+                    guard s.offset < 512 * 1024 * 1024 else { continue }
+                    slices.append((s.offset, decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data))
+                }
+                let rawCount = packet.raw.count
+                Task { @MainActor [weak self] in
+                    guard let self, var cur = self.job, cur.id == expectedID else { return }
+                    cur.packets += 1
+                    for m in marks { cur.marks.insert(m) }
+                    for slice in slices {
+                        // 按序号落位：丢包处留空，重传的覆盖原位置
+                        if slice.offset > cur.data.count { cur.data.append(Data(count: slice.offset - cur.data.count)) }
+                        if slice.offset == cur.data.count { cur.data.append(contentsOf: slice.bytes) }
+                        else {
+                            cur.data.replaceSubrange(slice.offset..<min(slice.offset + slice.bytes.count, cur.data.count),
+                                                     with: slice.bytes.prefix(cur.data.count - slice.offset))
+                        }
+                    }
+                    cur.lastActivity = .now
+                    self.job = cur
+                    let now = Date.now
+                    if now.timeIntervalSince(self.lastPullPublish) >= 0.25 {
+                        self.lastPullPublish = now
+                        self.pull = PullProgress(id: cur.id, received: cur.data.count, expected: cur.expected)
+                    }
+                    if now.timeIntervalSince(self.lastSliceLog) >= 0.25 {
+                        self.lastSliceLog = now
+                        self.addLog("← 切片包 #\(cur.packets) 长 \(rawCount)：\(packet.raw.prefix(40).hex)")
+                    }
+                    if cur.expected > 0, cur.data.count >= cur.expected { self.finishPull() }
+                }
             }
-            for s in Slice.parse(p) {
-                if s.marked { j.marks.insert(s.sequence) }
-                let plain = j.decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data
-                // 按序号落位：丢包处留空，重传的覆盖原位置
-                guard s.offset < 512 * 1024 * 1024 else { continue }
-                if s.offset > j.data.count { j.data.append(Data(count: s.offset - j.data.count)) }
-                if s.offset == j.data.count { j.data.append(contentsOf: plain) }
-                else { j.data.replaceSubrange(s.offset..<min(s.offset + plain.count, j.data.count), with: plain.prefix(j.data.count - s.offset)) }
-            }
-            j.lastActivity = .now
-            job = j
-            pull = PullProgress(id: j.id, received: j.data.count, expected: j.expected)
-            if j.expected > 0, j.data.count >= j.expected { finishPull() }
         case (0x1A, 0x0A):
-            guard var j = job else { return }
-            // 中途暂停过的录音，设备传到一段的结尾就会报「传完了」。没拿全就从断点接着要，
-            // 直到拿全，或者续传也不再有新数据为止。
-            if j.expected > 0, Double(j.data.count) < Double(j.expected) * 0.98, j.data.count > j.sizeAtResume, j.resumes < 200 {
-                j.resumes += 1
-                j.sizeAtResume = j.data.count
-                j.lastActivity = .now
-                job = j
-                addLog("录音还没传全（\(j.data.count) / \(j.expected)），第 \(j.resumes) 次续传")
-                ble.send(Command.pullFile(j.id, offset: UInt32(j.data.count / 160 * 166)))
-            } else {
-                finishPull()
+            // 排在切片队列后面：确保「传完了」不会抢在前面的切片合并之前执行。
+            pullQueue.async { [weak self] in
+                Task { @MainActor [weak self] in self?.completeTransfer() }
             }
         default:
             break
+        }
+    }
+
+    /// 设备说传完了：中途暂停过的录音没拿全就从断点接着要，直到拿全或续传不再有新数据。
+    private func completeTransfer() {
+        guard var j = job else { return }
+        if j.expected > 0, Double(j.data.count) < Double(j.expected) * 0.98, j.data.count > j.sizeAtResume, j.resumes < 200 {
+            j.resumes += 1
+            j.sizeAtResume = j.data.count
+            j.lastActivity = .now
+            job = j
+            addLog("录音还没传全（\(j.data.count) / \(j.expected)），第 \(j.resumes) 次续传")
+            ble.send(Command.pullFile(j.id, offset: UInt32(j.data.count / 160 * 166)))
+        } else {
+            finishPull()
         }
     }
 
@@ -1025,10 +1067,51 @@ final class BeanStore {
             problem = Problem(title: String(localized: "这条录音没传完整"), detail: String(localized: "蓝牙中途断了一下，只收到 \(j.expected > 0 ? j.data.count * 100 / j.expected : 0)%。录音还在录音豆里，没有丢。"), action: .download(j.id))
             return
         }
-        storeAudio(id: j.id, data: j.data, sliceMarks: j.marks)
+        let marks = j.marks
+        Task { [weak self] in await self?.storeAudioAsync(id: j.id, data: j.data, sliceMarks: marks) }
     }
 
-    /// 把收齐的音频存成文件、记进录音库。蓝牙下载和 Wi‑Fi 快传共用。
+    /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，主 actor 只做结果回填。
+    @discardableResult
+    func storeAudioAsync(id: UInt32, data: Data, sliceMarks: Set<UInt32>, processNow: Bool = true) async -> Bool {
+        let usable = data.count / OggOpus.frameSize * OggOpus.frameSize
+        guard usable > 0 else { return false }
+        let packets = OggOpus.frames(fromRaw: data.prefix(usable))
+        var marks = sliceMarks.map { Double($0) * 0.02 }
+        if let k = pendingMarks.firstIndex(where: { m in
+            m.file == id || (recordings.first(where: { $0.id == id })?.date.map { abs($0.timeIntervalSince(m.start)) < 15 } ?? false)
+        }) { marks += pendingMarks.remove(at: k).marks }
+        let ogg = oggURL(id), wav = wavURL(id)
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<Double, NSError> in
+            do {
+                try OggOpus.mux(packets: packets).write(to: ogg, options: .atomic)
+                return .success(try OpusDecoder.writeWAV(packets: packets, to: wav))
+            } catch {
+                return .failure(error as NSError)
+            }
+        }.value
+        switch result {
+        case .success(let seconds):
+            if let i = recordings.firstIndex(where: { $0.id == id }) {
+                recordings[i].downloaded = true
+                recordings[i].duration = seconds
+                recordings[i].marks = Self.mergeMarks(marks.filter { $0 <= seconds + 1 })
+                if !recordings[i].marks.isEmpty { addLog("这条录音有 \(recordings[i].marks.count) 个重点标记") }
+            }
+            saveLibrary()
+            if processNow, settings.autoProcess { process(id) }
+            return true
+        case .failure(let error):
+            let message = error.localizedDescription
+            addLog("保存失败，清掉半成品文件 \(id)：\(message)")
+            try? FileManager.default.removeItem(at: ogg)
+            try? FileManager.default.removeItem(at: wav)
+            problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(message)\n看看磁盘是不是满了。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
+            return false
+        }
+    }
+
+    /// 把收齐的音频存成文件、记进录音库（同步版，Wi‑Fi 快传收尾用）。
     /// `processNow` 为 false 时先不转写整理（快传期间电脑不在原来的网络上，云端模型连不到）。
     @discardableResult
     func storeAudio(id: UInt32, data: Data, sliceMarks: Set<UInt32>, processNow: Bool = true) -> Bool {
@@ -1105,11 +1188,12 @@ final class BeanStore {
             usage: usage
         )
         usageEntries = LLMUsageLedger.append(entry, to: usageEntries)
-        try? LLMUsageLedger.save(usageEntries, to: usageLedgerURL)
+        let entries = usageEntries, ledgerURL = usageLedgerURL
+        saveQueue.async { try? LLMUsageLedger.save(entries, to: ledgerURL) }
         if let recordingID, usage.totalTokens > 0,
            let i = recordings.firstIndex(where: { $0.id == recordingID }) {
             recordings[i].llmTokens += usage.totalTokens
-            saveLibrary()
+            saveLibrary()   // 和库文件合并防抖写盘，不再每次分块/润色都同步重编码 4.5 MB JSON
         }
     }
 
@@ -1123,9 +1207,35 @@ final class BeanStore {
         recordings = list.sorted { ($0.date ?? .distantPast, $0.id) > ($1.date ?? .distantPast, $1.id) }
     }
 
+    /// 300 ms 防抖、后台编码写盘。过渡上限：library.json 超过 20 MB 或单条字幕突破百条时，
+    /// 把 `Recording.segments` 拆到 `<dataRoot>/Transcripts/<id>.json` 按需加载；本次配合字幕句级合并
+    /// 已先把单条体量压缩 80%+，保持单文件零风险。
     func saveLibrary() {
-        let data = try? JSONEncoder().encode(recordings.filter(\.downloaded))
-        try? data?.write(to: libraryURL, options: .atomic)
+        let snapshot = recordings.filter(\.downloaded)
+        let url = libraryURL
+        saveGeneration += 1
+        let generation = saveGeneration
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.saveGeneration == generation else { return }
+            let data = try? JSONEncoder().encode(snapshot)
+            try? data?.write(to: url, options: .atomic)
+        }
+        saveWork = work
+        saveQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    /// App 退出前强制同步落盘，保证最后 300 ms 内的修改不丢。
+    func flushLibrarySync() {
+        saveWork?.cancel()
+        saveWork = nil
+        saveGeneration += 1
+        let snapshot = recordings.filter(\.downloaded)
+        let url = libraryURL
+        saveQueue.sync {
+            let data = try? JSONEncoder().encode(snapshot)
+            try? data?.write(to: url, options: .atomic)
+        }
     }
 
     func rename(_ id: UInt32, to title: String) {

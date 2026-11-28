@@ -153,9 +153,28 @@ extension BeanStore {
         people.filter { $0.status == .confirmed && !$0.isMe }.sorted { ($0.lastMetAt ?? .distantPast) > ($1.lastMetAt ?? .distantPast) }
     }
 
+    /// 人物库/录音库变化时重算一次可见来源，把 SQLite 扫描从渲染路径上挪走。
+    func refreshPeopleVisibilityCache() {
+        guard let db = peopleDB else {
+            visiblePendingIDs = Set(people.filter { $0.status == .pending }.map(\.id))
+            pendingPeopleCountCache = visiblePendingIDs.count
+            return
+        }
+        let live = Set(recordings.filter { !$0.peopleExcluded }.map(\.id))
+        var visible: Set<UUID> = []
+        for p in people where p.status == .pending {
+            let utts = (try? db.listUtterancesForPerson(personID: p.id)) ?? []
+            if utts.contains(where: { live.contains($0.recordingID) }) { visible.insert(p.id); continue }
+            let samples = (try? db.listSamples(personID: p.id)) ?? []
+            if samples.contains(where: { $0.recordingID == nil || live.contains($0.recordingID!) }) { visible.insert(p.id) }
+        }
+        visiblePendingIDs = visible
+        pendingPeopleCountCache = visible.count
+    }
+
     /// 待认识声音（未命名、未忽略，且仍有一处可见来源：未排除录音的发言/代表原声，或导入的样本）。
     var pendingPeople: [Person] {
-        people.filter { $0.status == .pending && hasVisibleSource($0.id) }
+        people.filter { $0.status == .pending && (peopleDB == nil || visiblePendingIDs.contains($0.id)) }
             .sorted { ($0.lastMetAt ?? .distantPast) > ($1.lastMetAt ?? .distantPast) }
     }
 
@@ -175,9 +194,6 @@ extension BeanStore {
         let samples = (try? db.listSamples(personID: pid)) ?? []
         return samples.contains { $0.recordingID == nil || live.contains($0.recordingID!) }
     }
-
-    /// 待认识声音的数量（首页折叠提示条用）。
-    var pendingPeopleCount: Int { pendingPeople.count }
 
     /// 把待认识声音命名并升格为已确认人物。
     func namePendingPerson(id: UUID, name: String) {

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 // MARK: - 双层来源筛选（第一层确定性元数据拦截 + 第二层声学信道门控）
@@ -22,6 +23,33 @@ extension Recording {
     nonisolated var speakerChannel: VoiceChannel {
         if let d = sourceDetail, d.contains("电脑声音") { return .speakerLoopback }
         return .nearField
+    }
+}
+
+// MARK: - 长音频按需读窗
+
+/// 只在 16 kHz 单声道 WAV 上使用：按样本区间从磁盘读一小段，绝不把整条录音驻留内存。
+private final class WindowedAudioSource {
+    private let file: AVAudioFile
+    let totalFrames: Int
+
+    init(_ url: URL) throws {
+        let file = try AVAudioFile(forReading: url)
+        guard file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1 else {
+            throw SpeakerPipelineError.badWindowedAudio
+        }
+        self.file = file
+        self.totalFrames = Int(file.length)
+    }
+
+    func samples(in range: Range<Int>) -> [Float] {
+        let lo = max(0, min(range.lowerBound, totalFrames))
+        let hi = max(lo, min(range.upperBound, totalFrames))
+        guard hi > lo, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(hi - lo)) else { return [] }
+        file.framePosition = Int64(lo)
+        do { try file.read(into: buffer, frameCount: AVAudioFrameCount(hi - lo)) } catch { return [] }
+        guard let channel = buffer.floatChannelData else { return [] }
+        return Array(UnsafeBufferPointer(start: channel[0], count: Int(buffer.frameLength)))
     }
 }
 
@@ -62,12 +90,24 @@ extension BeanStore {
     /// 路径 A：先声纹分割、提取声纹并与人物库匹配、再按「说话人切换边界 + 停顿」切块送本机 ASR。
     /// 返回带 `speaker` 与 `end` 的句子；分人区间（发言归属）幂等写入人物库，人工归属保留并重新套到新句子上。
     func transcribeWithSpeakers(_ id: UInt32, progress: @Sendable @escaping (Double) -> Void) async throws -> [Segment] {
-        let samples = try SpeakerEngine.loadMono16k(wavURL(id))
-        let diar = await SpeakerEngine.shared.diarize(samples: samples)
+        let url = wavURL(id)
+        let isLong = (recordings.first(where: { $0.id == id })?.duration ?? 0) > 15 * 60
+        let source = isLong ? try? WindowedAudioSource(url) : nil
+        let samples: [Float]?
+        let diar: [SpeakerEngine.DiarizedSegment]
+        if source != nil {
+            // 超长录音：逐窗读盘 + 逐窗分割，内存不随录音时长增长。
+            diar = try await SpeakerEngine.shared.diarizeStreaming(url)
+            samples = nil
+        } else {
+            let loaded = try SpeakerEngine.loadMono16k(url)
+            diar = await SpeakerEngine.shared.diarize(samples: loaded)
+            samples = loaded
+        }
         guard !diar.isEmpty else { throw SpeakerPipelineError.noSpeakerSegments }
 
         // 分人结果写进人物库：自动署名已有人物；没认出的先缓存，等场景确定后再决定建不建卡
-        await attributeSpeakers(id, samples: samples, diar: diar)
+        await attributeSpeakers(id, samples: samples, source: source, diar: diar)
 
         // 声纹引擎占着 ONNX 内存，转写前先释放，避免与 QwenASR/LocalLLM 叠加
         await SpeakerEngine.shared.reset()
@@ -80,9 +120,11 @@ extension BeanStore {
             try Task.checkCancellation()
             progress(Double(n) / Double(max(1, runs.count)))
             // 分人模型的段尾可能略超出音频时长（浮点/帧估算），夹到采样数以内，避免数组越界
-            let end = min(run.end, samples.count)
+            let end = min(run.end, source?.totalFrames ?? samples?.count ?? 0)
             guard end > run.start else { continue }
-            let piece = Array(samples[run.start..<end])
+            let piece: [Float]
+            if let source { piece = source.samples(in: run.start..<end) }
+            else { piece = Array(samples![run.start..<end]) }
             guard Self.hasSpeech(piece) else { continue }
             if end - run.start <= 15 * rate {
                 let text = try await QwenASR.shared.transcribe(samples: piece, serverPath: server)
@@ -109,12 +151,22 @@ extension BeanStore {
     /// 路径 B：文字稿不是按说话人切的（云端转写、系统识别）。本地有 WAV 时分人，再与现有句子按时间交集对齐。
     /// 整篇只有 `start = 0` 一句时没有逐句时间戳：不逐句归人，只留下可回听的声学时间线。
     func alignTranscriptWithSpeakers(_ id: UInt32, segments: inout [Segment]) async {
-        guard let i = recordings.firstIndex(where: { $0.id == id }), speakerPathApplies(recordings[i]), !segments.isEmpty,
-              let samples = try? SpeakerEngine.loadMono16k(wavURL(id)) else { return }
+        guard let i = recordings.firstIndex(where: { $0.id == id }), speakerPathApplies(recordings[i]), !segments.isEmpty else { return }
         let duration = recordings[i].duration
-        let diar = await SpeakerEngine.shared.diarize(samples: samples)
+        let url = wavURL(id)
+        let source = duration > 15 * 60 ? try? WindowedAudioSource(url) : nil
+        let samples: [Float]?
+        let diar: [SpeakerEngine.DiarizedSegment]
+        if source != nil {
+            diar = (try? await SpeakerEngine.shared.diarizeStreaming(url)) ?? []
+            samples = nil
+        } else {
+            let loaded = try? SpeakerEngine.loadMono16k(url)
+            samples = loaded
+            if let loaded { diar = await SpeakerEngine.shared.diarize(samples: loaded) } else { diar = [] }
+        }
         guard !diar.isEmpty else { return }
-        await attributeSpeakers(id, samples: samples, diar: diar)
+        await attributeSpeakers(id, samples: samples, source: source, diar: diar)
         await SpeakerEngine.shared.reset()
 
         let whole = segments.count == 1 && segments[0].start == 0
@@ -139,10 +191,33 @@ extension BeanStore {
     }
 
     /// 分人后提取声纹、与人物库比对，并把区间写进发言表。
-    private func attributeSpeakers(_ id: UInt32, samples: [Float], diar: [SpeakerEngine.DiarizedSegment]) async {
-        let embeddings = await SpeakerEngine.shared.embeddings(for: samples, segments: diar)
+    private func attributeSpeakers(_ id: UInt32, samples: [Float]?, source: WindowedAudioSource?,
+                                   diar: [SpeakerEngine.DiarizedSegment]) async {
+        let embeddings: [SpeakerEngine.Embedding]
+        if let source {
+            embeddings = await embeddingsFromSource(source, diar: diar)
+        } else if let samples {
+            embeddings = await SpeakerEngine.shared.embeddings(for: samples, segments: diar)
+        } else {
+            embeddings = []
+        }
         let matches = matchSpeakers(id, diar: diar, embeddings: embeddings)
         persistSpeakerRuns(id, diar: diar, matches: matches)
+    }
+
+    /// 逐段按需读窗提声纹：每段算完就释放，整条 4.5h 录音不会同时驻留 1 GB PCM。
+    private func embeddingsFromSource(_ source: WindowedAudioSource, diar: [SpeakerEngine.DiarizedSegment]) async -> [SpeakerEngine.Embedding] {
+        var out: [SpeakerEngine.Embedding] = []
+        for seg in diar where !seg.overlap && seg.end - seg.start >= 1.2 {
+            let piece = source.samples(in: Int(seg.start * 16000)..<Int(seg.end * 16000))
+            guard piece.count >= 16000 / 4 else { continue }
+            let local = SpeakerEngine.DiarizedSegment(start: 0, end: Double(piece.count) / 16000, speaker: seg.speaker)
+            for var e in await SpeakerEngine.shared.embeddings(for: piece, segments: [local]) {
+                e.start = seg.start; e.end = seg.end
+                out.append(e)
+            }
+        }
+        return out
     }
 
     /// 把每个本地说话人的声纹与人物库比对，得出「自动署名 / 建议确认 / 新人」三档结论。
@@ -282,10 +357,12 @@ extension BeanStore {
 
 enum SpeakerPipelineError: LocalizedError {
     case noSpeakerSegments
+    case badWindowedAudio
 
     var errorDescription: String? {
         switch self {
         case .noSpeakerSegments: String(localized: "声纹模型没分出说话人，先按整段转写。")
+        case .badWindowedAudio: String(localized: "这段音频不是 16 kHz 单声道，无法按窗读取。")
         }
     }
 }

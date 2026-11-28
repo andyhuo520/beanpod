@@ -123,13 +123,31 @@ nonisolated enum Analyzer {
 
     static func prepareAnalysisMaterial(
         transcript: String,
-        summarizeWith: @Sendable (Int, String) async throws -> String
+        cloud: Bool = false,
+        summarizeWith: @Sendable @escaping (Int, String) async throws -> String
     ) async throws -> String {
         guard transcript.count > 9000 else { return transcript }
-        var notes: [String] = []
-        for (i, chunk) in split(transcript, size: 6000).enumerated() {
-            let note = try await summarizeWith(i, chunk)
-            notes.append("【第 \(i + 1) 段】\n" + note)
+        let chunks = split(transcript, size: 6000)
+        guard cloud else {
+            // 本机 llama-server 是 -np 1：并发只会排队，保持严格串行。
+            var notes: [String] = []
+            for (i, chunk) in chunks.enumerated() {
+                let note = try await summarizeWith(i, chunk)
+                notes.append("【第 \(i + 1) 段】\n" + note)
+            }
+            return notes.joined(separator: "\n\n")
+        }
+        var notes = [String](repeating: "", count: chunks.count)
+        try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            var iterator = chunks.enumerated().makeIterator()
+            for _ in 0..<min(3, chunks.count) {
+                guard let (i, chunk) = iterator.next() else { break }
+                group.addTask { (i, try await summarizeWith(i, chunk)) }
+            }
+            for try await (i, note) in group {
+                notes[i] = "【第 \(i + 1) 段】\n" + note
+                if let (j, chunk) = iterator.next() { group.addTask { (j, try await summarizeWith(j, chunk)) } }
+            }
         }
         return notes.joined(separator: "\n\n")
     }
@@ -245,11 +263,25 @@ nonisolated enum Analyzer {
 
     /// 把一句句口语理顺：去语气词和重复、补标点，意思和信息不动。句数和顺序保持不变，这样每句还能对上时间。
     static func polish(_ lines: [String], config: LLMConfig) async throws -> [String] {
-        var out: [String] = []
-        for batch in stride(from: 0, to: lines.count, by: 30).map({ Array(lines[$0..<min($0 + 30, lines.count)]) }) {
-            out += try await polishBatch(batch, config: config).lines
+        let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
+        guard !config.builtIn else {
+            var out: [String] = []
+            for batch in batches { out += try await polishBatch(batch, config: config).lines }
+            return out
         }
-        return out
+        var results = [[String]](repeating: [], count: batches.count)
+        try await withThrowingTaskGroup(of: (Int, [String]).self) { group in
+            var iterator = batches.enumerated().makeIterator()
+            for _ in 0..<min(3, batches.count) {
+                guard let (i, batch) = iterator.next() else { break }
+                group.addTask { (i, try await polishBatch(batch, config: config).lines) }
+            }
+            for try await (i, cleaned) in group {
+                results[i] = cleaned
+                if let (j, batch) = iterator.next() { group.addTask { (j, try await polishBatch(batch, config: config).lines) } }
+            }
+        }
+        return results.flatMap { $0 }
     }
 
     static func polishBatch(_ batch: [String], config: LLMConfig) async throws -> (lines: [String], usage: LLMTokenUsage) {

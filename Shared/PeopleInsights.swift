@@ -102,6 +102,8 @@ extension BeanStore {
         guard localLLMReady, LocalLLM.modelURL != nil else { return }
 
         do {
+            // 人物抽取要把本机模型占住：先让转写用的 llama-server 退出，杜绝双实例并存。
+            await QwenASR.shared.stop()
             let local = try await LocalLLM.shared.ensureRunning(serverPath: settings.llamaServerPath)
             let extracted = try await PersonInsightExtractor.extract(lines: lines, config: local)
             applyPeopleInsights(extracted, lines: lines, recordingID: id)

@@ -98,6 +98,36 @@ private func writeSyntheticFloatWAV(
     #expect(maxDiff < 1e-5)
 }
 
+@Test func truncatedDecodeIsReportedInsteadOfSilentlySavingHalfAudio() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let src = dir.appendingPathComponent("truncated.wav")
+    let frames = 48_000 // 打开时声明 3 秒
+    try writeSyntheticFloatWAV(to: src, sampleRate: 16_000, channels: 1, frameCount: frames) { _, i in
+        0.4 * sin(Float(2.0 * Double.pi * 440.0 * Double(i) / 16_000))
+    }
+    let reader = try Mono16kStreamReader(url: src)
+    // 打开之后把文件截成一半：AVAudioFile 记着原始长度，后续读取会在中途报 eofErr。
+    var raw = try Data(contentsOf: src)
+    raw = raw.prefix(44 + 24_000 * 4)
+    try raw.write(to: src)
+
+    var delivered = 0
+    var sawTruncation = false
+    do {
+        while !reader.isAtEnd {
+            let chunk = try reader.readNext(maxFrames: 8_192)
+            if chunk.isEmpty { break }
+            delivered += chunk.count
+        }
+    } catch AudioStreamError.truncatedDecode(let count) {
+        sawTruncation = true
+        #expect(count > 0)
+    }
+    #expect(sawTruncation)
+    #expect(delivered < frames)   // 出错的那一批整批丢弃；transcodeToMono16kWAV 会删掉临时 WAV 再走 ffmpeg
+}
+
 @Test func mixesTwoTracksWithPositiveAndNegativeOffsetStreaming() throws {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }

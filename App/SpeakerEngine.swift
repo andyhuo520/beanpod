@@ -137,9 +137,9 @@ actor SpeakerEngine {
         return Self.markOverlaps(d.process(samples: samples).map { DiarizedSegment(start: Double($0.start), end: Double($0.end), speaker: $0.speaker) })
     }
 
-    /// 分窗参数：每窗 5 分钟，相邻窗重叠 30 秒。
+    /// 分窗参数：每窗 5 分钟，相邻窗重叠 15 秒（单窗约 19 MB Float32）。
     nonisolated static let windowSeconds: Double = 300
-    nonisolated static let windowOverlap: Double = 30
+    nonisolated static let windowOverlap: Double = 15
 
     nonisolated static func windows(sampleCount: Int, rate: Int = 16000) -> [Range<Int>] {
         let window = Int(windowSeconds * Double(rate)), step = window - Int(windowOverlap * Double(rate))
@@ -179,6 +179,58 @@ actor SpeakerEngine {
             windows.append(WindowLinker.Window(turns: local.map { WindowLinker.Turn(start: $0.start, end: $0.end, speaker: $0.speaker) },
                                                centroids: centroids, keepFrom: n == 0 ? 0 : t0 + Self.windowOverlap,
                                                cutAt: r.upperBound >= samples.count ? nil : t0 + Self.windowSeconds))
+        }
+        let linked = WindowLinker.merge(windows) { Self.cosine($0, $1) }
+        return Self.markOverlaps(linked.map { DiarizedSegment(start: $0.start, end: $0.end, speaker: $0.speaker) })
+    }
+
+    /// 超长录音走这里：按 framePosition 逐窗读盘，一窗算完立刻释放 PCM，峰值内存不随录音时长增长。
+    /// 时间轴始终按绝对样本下标换算，和一次性读入再分窗的结果对齐。
+    func diarizeStreaming(_ url: URL, numClusters: Int = -1, threshold: Float = 0.5, numThreads: Int = 1) throws -> [DiarizedSegment] {
+        let segURL = Self.modelFile(Self.segmentationName)
+        let embURL = Self.modelFile(Self.embeddingCAMPPName)
+        guard FileManager.default.fileExists(atPath: segURL.path),
+              FileManager.default.fileExists(atPath: embURL.path),
+              let file = try? AVAudioFile(forReading: url),
+              file.processingFormat.sampleRate == 16000, file.processingFormat.channelCount == 1,
+              let d = ensureDiarizer(segmentation: segURL, embedding: embURL,
+                                     numClusters: numClusters, threshold: threshold, numThreads: numThreads) else { return [] }
+        let windowFrames = Int(Self.windowSeconds * 16000)
+        let stepFrames = Int((Self.windowSeconds - Self.windowOverlap) * 16000)
+        guard let sampleBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(windowFrames)) else { return [] }
+
+        var windows: [WindowLinker.Window] = []
+        var start: AVAudioFramePosition = 0
+        var index = 0
+        while start < file.length {
+            let count = AVAudioFrameCount(min(Int64(windowFrames), file.length - start))
+            file.framePosition = start
+            sampleBuffer.frameLength = 0
+            try file.read(into: sampleBuffer, frameCount: count)
+            guard let channel = sampleBuffer.floatChannelData else { break }
+            let samples = Array(UnsafeBufferPointer(start: channel[0], count: Int(sampleBuffer.frameLength)))
+            let t0 = Double(start) / 16000
+            let local = d.process(samples: samples).map {
+                DiarizedSegment(start: t0 + Double($0.start), end: t0 + Double($0.end), speaker: $0.speaker)
+            }
+            var sums: [Int: [Float]] = [:], counts: [Int: Int] = [:]
+            for e in embeddings(for: samples, segments: local) {
+                var s = sums[e.speaker] ?? [Float](repeating: 0, count: e.vector.count)
+                for i in 0..<min(s.count, e.vector.count) { s[i] += e.vector[i] }
+                sums[e.speaker] = s; counts[e.speaker, default: 0] += 1
+            }
+            var centroids: [Int: [Float]] = [:]
+            for (spk, s) in sums {
+                let len = s.reduce(Float(0)) { $0 + $1 * $1 }.squareRoot()
+                if len > 0 { centroids[spk] = s.map { $0 / len } }
+            }
+            windows.append(WindowLinker.Window(
+                turns: local.map { WindowLinker.Turn(start: $0.start, end: $0.end, speaker: $0.speaker) },
+                centroids: centroids,
+                keepFrom: index == 0 ? 0 : t0 + Self.windowOverlap,
+                cutAt: start + Int64(count) >= file.length ? nil : t0 + Self.windowSeconds))
+            start += Int64(stepFrames)
+            index += 1
         }
         let linked = WindowLinker.merge(windows) { Self.cosine($0, $1) }
         return Self.markOverlaps(linked.map { DiarizedSegment(start: $0.start, end: $0.end, speaker: $0.speaker) })

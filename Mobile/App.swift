@@ -7,6 +7,7 @@ import SwiftUI
 @main
 struct BeanPodMobileApp: App {
     @State private var store = BeanStore()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some SwiftUI.Scene {
         WindowGroup {
@@ -14,6 +15,9 @@ struct BeanPodMobileApp: App {
                 .environment(store)
                 .tint(Theme.accent)
                 .preferredColorScheme(store.settings.appearance.scheme)
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .background { store.flushLibrarySync() }
+                }
         }
     }
 }

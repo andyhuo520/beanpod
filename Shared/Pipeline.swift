@@ -58,6 +58,18 @@ extension BeanStore {
         ).isEmpty
     }
 
+    /// 轻量档是否走云端 API（本机 -np 1 必须串行，云端才有界并发 3）。
+    private var lightAnalysisUsesCloud: Bool {
+        LLMRouter.resolveCandidates(
+            tier: .light, mode: llmAnalysisMode,
+            primary: settings.primaryCloudEndpoint, light: settings.lightCloudEndpoint,
+            localReady: localLLMReady, lightUseLocalFirst: settings.lightUseLocalFirst
+        ).contains { candidate in
+            if case .cloud = candidate { return true }
+            return false
+        }
+    }
+
     /// 按分级路由器给出的顺序依次尝试可用模型，直到有一次调用成功。
     func withLLM<T: Sendable>(tier: LLMTier = .primary, _ work: @Sendable (LLMConfig) async throws -> T) async throws -> T {
         let candidates = LLMRouter.resolveCandidates(
@@ -223,6 +235,9 @@ extension BeanStore {
         // 1. 转写
         if (rec.transcript ?? "").isEmpty || retranscribing.contains(id) {
             stages[id] = .transcribing(0)
+            // 上一条录音的人物抽取/分析可能把 LocalLLM 留在内存里：进 QwenASR 或声纹分人前必须先停，
+            // 否则两个 llama-server 并存，实测内存冲到 3.9 GB。
+            await LocalLLM.shared.stop()
             do {
                 let segments: [Segment], engine: String
                 var bySpeaker = false      // 这次转写是不是已经按说话人切的（路径 A）
@@ -321,6 +336,7 @@ extension BeanStore {
         if alreadyTranscribed, !rec.segments.isEmpty, speakerPathApplies(rec),
            ((try? peopleDB?.listUtterances(recordingID: id)) ?? []).isEmpty {
             stages[id] = .transcribing(0)
+            await LocalLLM.shared.stop()
             await backfillSpeakers(id)
             stages[id] = nil
         }
@@ -344,11 +360,14 @@ extension BeanStore {
         var result: Analysis
         refreshASRAvailability()
         if analysisAvailable {
-            // 转写模型和分析模型不同时占内存
+            // 转写模型、声纹引擎和分析模型不同时占内存
             await QwenASR.shared.stop()
+            #if os(macOS)
+            await SpeakerEngine.shared.reset()
+            #endif
             let profession = settings.profession, duration = rec.duration
             do {
-                let material = try await Analyzer.prepareAnalysisMaterial(transcript: transcript) { chunkIndex, chunk in
+                let material = try await Analyzer.prepareAnalysisMaterial(transcript: transcript, cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
                     try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
                         let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config)
                         return (res.content, res.usage)
@@ -423,15 +442,42 @@ extension BeanStore {
     }
 
     private func polishSegmentsWithLLM(_ lines: [String], recordingID: UInt32) async throws -> [String] {
-        var out: [String] = []
         let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
-        for batch in batches {
-            let cleaned = try await withLLM(task: .polish, tier: .light, recordingID: recordingID) { config in
-                try await Analyzer.polishBatch(batch, config: config)
+        guard lightAnalysisUsesCloud else {
+            var out: [String] = []
+            for batch in batches {
+                let cleaned = try await withLLM(task: .polish, tier: .light, recordingID: recordingID) { config in
+                    try await Analyzer.polishBatch(batch, config: config)
+                }
+                out += cleaned
             }
-            out += cleaned
+            return out
         }
-        return out
+        // 云端 API：最多 3 批并发，按索引回填保证句子顺序与批次严格对应。
+        var results = [[String]](repeating: [], count: batches.count)
+        try await withThrowingTaskGroup(of: (Int, [String], LLMTokenUsage, LLMConfig).self) { group in
+            func submit(_ index: Int, _ batch: [String]) {
+                group.addTask { [weak self] in
+                    guard let self else { throw AnalyzerError.notConfigured }
+                    let outcome: ([String], LLMTokenUsage, LLMConfig) = try await self.withLLM(tier: .light) { config in
+                        let res = try await Analyzer.polishBatch(batch, config: config)
+                        return (res.lines, res.usage, config)
+                    }
+                    return (index, outcome.0, outcome.1, outcome.2)
+                }
+            }
+            var iterator = batches.enumerated().makeIterator()
+            for _ in 0..<min(3, batches.count) {
+                guard let (i, batch) = iterator.next() else { break }
+                submit(i, batch)
+            }
+            for try await (index, cleaned, usage, config) in group {
+                results[index] = cleaned
+                recordLLMUsage(task: .polish, tier: .light, config: config, recordingID: recordingID, usage: usage)
+                if let (i, batch) = iterator.next() { submit(i, batch) }
+            }
+        }
+        return results.flatMap { $0 }
     }
 
     /// 手动对单条录音做一次 AI 逐句润色（走轻量模型层级，仅写入 `segment.clean`，保留原文）。
