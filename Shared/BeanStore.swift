@@ -150,6 +150,8 @@ final class BeanStore {
     var queue: [UInt32] = []
     /// 每条录音当前处在流水线的哪一步；不在表里就是空闲。
     var stages: [UInt32: Stage] = [:] { didSet { trackStages(from: oldValue) } }
+    /// 等待本次成功纪要落定后才写入 noteStyle 的风格；失败不提交，可用同一风格重试。
+    var pendingNoteStyles: [UInt32: String] = [:]
     /// 每条录音当前这一步是什么时候开始的（ProcessingETA.swift 估剩余时间用）
     @ObservationIgnored var stageSince: [UInt32: Date] = [:]
     /// 这一批从什么时候开始处理的；都处理完了为空
@@ -1195,7 +1197,7 @@ final class BeanStore {
         )
         usageEntries = LLMUsageLedger.append(entry, to: usageEntries)
         let entries = usageEntries, ledgerURL = usageLedgerURL
-        saveQueue.async { try? LLMUsageLedger.save(entries, to: ledgerURL) }
+        Self.writeUsageLedgerAsync(entries, to: ledgerURL, on: saveQueue)
         if let recordingID, usage.totalTokens > 0,
            let i = recordings.firstIndex(where: { $0.id == recordingID }) {
             recordings[i].llmTokens += usage.totalTokens
@@ -1213,18 +1215,40 @@ final class BeanStore {
         recordings = list.sorted { ($0.date ?? .distantPast, $0.id) > ($1.date ?? .distantPast, $1.id) }
     }
 
+    /// 交给后台队列的值快照。Recording 是纯值类型、这里只读取，不跨线程共享可变状态。
+    private struct LibraryWriteSpec: @unchecked Sendable {
+        let recordings: [Recording]
+        let url: URL
+    }
+
+    /// 明确非隔离的写盘代码：DispatchWorkItem 的闭包若继承 MainActor 隔离，会在后台队列上
+    /// 触发 swift_task_checkIsolatedSwift 断言并崩溃。编码与原子写全部留在这条函数里。
+    nonisolated private static func writeLibrarySnapshot(_ spec: LibraryWriteSpec) {
+        let data = try? JSONEncoder().encode(spec.recordings)
+        try? data?.write(to: spec.url, options: .atomic)
+    }
+
+    /// 关键点：闭包必须在非隔离函数内部创建，才不会被推断成 MainActor 隔离。
+    nonisolated private static func makeLibraryWriteWork(_ spec: LibraryWriteSpec) -> DispatchWorkItem {
+        DispatchWorkItem { writeLibrarySnapshot(spec) }
+    }
+
+    nonisolated private static func writeLibrarySync(_ spec: LibraryWriteSpec, on queue: DispatchQueue) {
+        queue.sync { writeLibrarySnapshot(spec) }
+    }
+
+    nonisolated private static func writeUsageLedgerAsync(_ entries: [LLMUsageEntry], to url: URL, on queue: DispatchQueue) {
+        queue.async { try? LLMUsageLedger.save(entries, to: url) }
+    }
+
     /// 300 ms 防抖、后台编码写盘。过渡上限：library.json 超过 20 MB 或单条字幕突破百条时，
     /// 把 `Recording.segments` 拆到 `<dataRoot>/Transcripts/<id>.json` 按需加载；本次配合字幕句级合并
     /// 已先把单条体量压缩 80%+，保持单文件零风险。
     func saveLibrary() {
-        let snapshot = recordings.filter(\.downloaded)
-        let url = libraryURL
+        let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
         // 旧 work 取消后不会再执行，串行队列保证同一时刻只有一次写盘，无需跨线程读 generation。
         saveWork?.cancel()
-        let work = DispatchWorkItem {
-            let data = try? JSONEncoder().encode(snapshot)
-            try? data?.write(to: url, options: .atomic)
-        }
+        let work = Self.makeLibraryWriteWork(spec)
         saveWork = work
         saveQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
@@ -1233,12 +1257,8 @@ final class BeanStore {
     func flushLibrarySync() {
         saveWork?.cancel()
         saveWork = nil
-        let snapshot = recordings.filter(\.downloaded)
-        let url = libraryURL
-        saveQueue.sync {
-            let data = try? JSONEncoder().encode(snapshot)
-            try? data?.write(to: url, options: .atomic)
-        }
+        let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
+        Self.writeLibrarySync(spec, on: saveQueue)
     }
 
     func rename(_ id: UInt32, to title: String) {
