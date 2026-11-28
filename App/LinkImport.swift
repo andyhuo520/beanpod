@@ -77,8 +77,10 @@ extension BeanStore {
             guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
             Task { @MainActor in
                 if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) {
-                    self?.linkJobs[k].phase = "下载音轨"
-                    self?.linkJobs[k].progress = 0.85 * percent / 100
+                    // 迟到的下载回调不能把已经进入转码/校验的单一任务退回下载阶段。
+                    guard ProgressGate.isDownloadCallback(phase: self?.linkJobs[k].phase ?? "") else { return }
+                    let next = 0.85 * percent / 100
+                    self?.linkJobs[k].progress = ProgressGate.apply(next, after: self?.linkJobs[k].progress)
                 }
             }
         }
@@ -274,8 +276,10 @@ extension BeanStore {
             guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
             Task { @MainActor in
                 if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) {
-                    self?.linkJobs[k].phase = "下载音轨"
-                    self?.linkJobs[k].progress = 0.85 * percent / 100
+                    // 迟到的下载回调不能把已经进入转码/校验的单一任务退回下载阶段。
+                    guard ProgressGate.isDownloadCallback(phase: self?.linkJobs[k].phase ?? "") else { return }
+                    let next = 0.85 * percent / 100
+                    self?.linkJobs[k].progress = ProgressGate.apply(next, after: self?.linkJobs[k].progress)
                 }
             }
         }
@@ -308,7 +312,8 @@ extension BeanStore {
                 guard let self, let k = self.linkJobs.firstIndex(where: { $0.id == id }) else { return }
                 self.linkJobs[k].phase = "正在转换音频格式"
                 if let p {
-                    self.linkJobs[k].progress = 0.85 + 0.15 * p
+                    let next = 0.85 + 0.15 * p
+                    self.linkJobs[k].progress = ProgressGate.apply(next, after: self.linkJobs[k].progress)
                 } else {
                     self.linkJobs[k].progress = nil   // 未知进度：UI 用流动条，不虚标
                 }
@@ -323,28 +328,34 @@ extension BeanStore {
         recordings[k].titleEdited = !title.isEmpty        // 原作者起的标题留着，整理时不换
         recordings[k].origin = author.isEmpty ? platform : "\(platform) · @\(author)"
         recordings[k].source = page
-        // 时长核验：缺失超过 15% 就明确告警，不再把半截音频当成完整素材静默入库。
+        // 时长核验：缺失超过 15% 只呈现「音频不完整」与重下入口，绝不进入校验完成/成功提示。
+        let audioComplete: Bool
         if let expected = expectedDuration, expected >= 60, recordings[k].duration < expected * 0.85 {
             let got = Int(recordings[k].duration), total = Int(expected)
+            audioComplete = false
             addLog("素材音频不完整：\(got)s / \(total)s（\(rid)）")
             problem = Problem(
                 title: String(localized: "音频不完整：仅下载到 \(got) 秒 / 原片 \(total) 秒"),
                 detail: String(localized: "自动重解和换线路重下后仍然缺了一截。文字稿和字幕已保留，可以在这条素材详情的「⋯」里点「重新下载音频」再试一次。")
             )
+        } else {
+            audioComplete = true
         }
         if cues.count >= 3 {
             recordings[k].segments = cues.map { Segment(start: $0.start, text: applyVocabulary($0.text)) }
             recordings[k].transcript = recordings[k].segments.map(\.text).joined(separator: "\n")
             recordings[k].transcribedBy = "平台字幕"
         }
-        // 时长核验与入库都完成后才置 100%，不留「下载完就假完成」。
-        if let k = linkJobs.firstIndex(where: { $0.id == id }) {
+        // 核验与入库都通过才置 100% 并提示成功；不完整素材只保留告警与重下入口。
+        if audioComplete, let k = linkJobs.firstIndex(where: { $0.id == id }) {
             linkJobs[k].phase = "校验完成"
             linkJobs[k].progress = 1
         }
         saveLibrary()
-        addLog("链接导入完成：\(rid)「\(title)」\(cues.count >= 3 ? "，用了平台字幕 \(cues.count) 句" : "")")
-        toast("checkmark.circle.fill", String(localized: "导入好了：\(title.isEmpty ? platform : String(title.prefix(18)))"))
+        if audioComplete {
+            addLog("链接导入完成：\(rid)「\(title)」\(cues.count >= 3 ? "，用了平台字幕 \(cues.count) 句" : "")")
+            toast("checkmark.circle.fill", String(localized: "导入好了：\(title.isEmpty ? platform : String(title.prefix(18)))"))
+        }
         // 画面：按设置（和导入时的勾选）决定留不留
         let override = linkJobs.first { $0.id == id }?.keepVideo
         if let video, video != audio {

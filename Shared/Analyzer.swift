@@ -139,7 +139,8 @@ nonisolated enum Analyzer {
         transcript: String,
         segments: [Segment]? = nil,
         cloud: Bool = false,
-        summarizeWith: @Sendable @escaping (Int, String) async throws -> String
+        summarizeWith: @Sendable @escaping (Int, String) async throws -> String,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
         let lines: [String]
         if let segments, !segments.isEmpty {
@@ -175,8 +176,11 @@ nonisolated enum Analyzer {
                     guard let (i, chunk) = iterator.next() else { break }
                     group.addTask { (i, try await summarizeWith(i, chunk)) }
                 }
+                var done = 0
                 for try await (i, note) in group {
                     notes[i] = "【第 \(i + 1) 段】\n" + note
+                    done += 1
+                    onProgress?(Double(done) / Double(chunks.count))
                     if let (j, chunk) = iterator.next() { group.addTask { (j, try await summarizeWith(j, chunk)) } }
                 }
             }
@@ -187,6 +191,7 @@ nonisolated enum Analyzer {
         for (i, chunk) in chunks.enumerated() {
             let note = try await summarizeWith(i, chunk)
             notes.append("【第 \(i + 1) 段】\n" + note)
+            onProgress?(Double(i + 1) / Double(chunks.count))
         }
         return notes.joined(separator: "\n\n")
     }

@@ -98,7 +98,13 @@ extension BeanStore {
         let diar: [SpeakerEngine.DiarizedSegment]
         if source != nil {
             // 超长录音：逐窗读盘 + 逐窗分割，内存不随录音时长增长。
-            diar = try await SpeakerEngine.shared.diarizeStreaming(url)
+            diar = try await SpeakerEngine.shared.diarizeStreaming(url) { [weak self] f in
+                let next = 0.15 + 0.65 * f
+                Task { @MainActor [weak self] in
+                    guard let self, case .diarizing(let old)? = self.stages[id] else { return }
+                    self.stages[id] = .diarizing(ProgressGate.apply(next, after: old) ?? next)
+                }
+            }
             samples = nil
         } else {
             let loaded = try SpeakerEngine.loadMono16k(url)
@@ -113,6 +119,8 @@ extension BeanStore {
         stages[id] = .diarizing(0.90)   // Pyannote 完成，声纹提取收尾
         let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
+        // 声纹引擎释放后显式切到转写，不让阶段停在「分人 90%」。
+        stages[id] = .transcribing(0)
 
         var segments: [Segment] = []
         let server = settings.llamaServerPath
@@ -161,7 +169,13 @@ extension BeanStore {
         let samples: [Float]?
         let diar: [SpeakerEngine.DiarizedSegment]
         if source != nil {
-            diar = (try? await SpeakerEngine.shared.diarizeStreaming(url)) ?? []
+            diar = (try? await SpeakerEngine.shared.diarizeStreaming(url) { [weak self] f in
+                let next = 0.15 + 0.65 * f
+                Task { @MainActor [weak self] in
+                    guard let self, case .diarizing(let old)? = self.stages[id] else { return }
+                    self.stages[id] = .diarizing(ProgressGate.apply(next, after: old) ?? next)
+                }
+            }) ?? []
             samples = nil
         } else {
             let loaded = try? SpeakerEngine.loadMono16k(url)

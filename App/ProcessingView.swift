@@ -86,7 +86,8 @@ struct ProcessingList: View {
         case .diarizing(let f): return String(localized: "声纹分人 \(Int(f * 100))%")
         case .transcribing:
             let len = r.map { BeanStore.spokenSpan($0.duration, rough: true, approx: false) } ?? ""
-            return len.isEmpty ? String(localized: "把录音变成文字") : String(localized: "把录音变成文字 · \(len)的音频")
+            let base = len.isEmpty ? String(localized: "把录音变成文字") : String(localized: "把录音变成文字 · \(len)的音频")
+            return item.fraction == nil ? base + String(localized: "（等待模型）") : base
         case .analyzing: return String(localized: "整理纪要中 · 已用 \(BeanStore.spokenSpan(item.elapsed))")
         case .polishing(let f): return String(localized: "AI 润色 \(Int(f * 100))%")
         case .extractingPeople: return String(localized: "人物整理中")
@@ -97,8 +98,12 @@ struct ProcessingList: View {
     private func eta(_ item: BeanStore.ETA, position: Int) -> String {
         switch item.stage {
         case .diarizing: return String(localized: "还要\(BeanStore.spokenSpan(item.remaining, rough: true))（含后续处理）")
-        case .transcribing: return String(localized: "还要\(BeanStore.spokenSpan(item.remaining, rough: true))（含整理纪要）")
-        case .analyzing: return item.elapsed < store.analysisSeconds ? String(localized: "通常 \(BeanStore.spokenSpan(store.analysisSeconds, rough: true)) 左右") : String(localized: "快好了，比平时久一点")
+        case .transcribing:
+            if item.fraction == nil { return item.waitingTooLong ? String(localized: "耗时比平时久，仍在等待模型返回") : String(localized: "等待模型返回…") }
+            return String(localized: "还要\(BeanStore.spokenSpan(item.remaining, rough: true))（含整理纪要）")
+        case .analyzing:
+            if item.waitingTooLong { return String(localized: "耗时比平时久，仍在等待模型返回") }
+            return item.elapsed < store.analysisSeconds ? String(localized: "通常 \(BeanStore.spokenSpan(store.analysisSeconds, rough: true)) 左右") : String(localized: "快好了，比平时久一点")
         case .polishing, .extractingPeople: return item.waitingTooLong ? String(localized: "耗时比平时久，仍在等待模型返回") : String(localized: "马上就好")
         case .queued:
             return String(localized: "排在第 \(position + 1) 个 · 预计\(BeanStore.spokenSpan(item.startsIn ?? 0, rough: true))后开始")

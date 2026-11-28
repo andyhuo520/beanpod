@@ -350,6 +350,18 @@ final class PeopleDBTests: XCTestCase {
         XCTAssertNotNil(try db.person(id: secondary.id))
     }
 
+    /// 用应用自己的 PeopleDB 建两张测试卡：一张已确认、一张待认识，供 UI 点验前确认可读。
+    func testTwoCardsCreatedByPeopleDBAreReadable() throws {
+        let db = try openDB()
+        let confirmed = try db.createPerson(displayName: "老王", status: .confirmed)
+        let pending = try db.createPerson(displayName: "", status: .pending)
+        let all = try db.listPersons()
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(all.first(where: { $0.id == confirmed.id })?.status, .confirmed)
+        XCTAssertEqual(all.first(where: { $0.id == pending.id })?.status, .pending)
+        XCTAssertEqual(try db.personID(recordingID: 77, localSpeaker: 2), nil)
+    }
+
     func testPersonIDPrefersManualAttribution() throws {
         let db = try openDB()
         let auto = try db.createPerson(displayName: "", status: .pending)

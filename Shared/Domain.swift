@@ -388,6 +388,16 @@ nonisolated struct Todo: Codable, Equatable, Identifiable {
     var done = false
 }
 
+/// 进度单调护栏：同一阶段的更新只前进不后退；nil 表示未知，交给 UI 显示等待态。
+nonisolated enum ProgressGate {
+    static func apply(_ next: Double?, after previous: Double?) -> Double? {
+        guard let next else { return nil }
+        return max(0, min(1, max(next, previous ?? 0)))
+    }
+
+    static func isDownloadCallback(phase: String) -> Bool { phase == "下载音轨" }
+}
+
 /// 自动整理与手动润色共用一条处理槽位，双向互斥；失败后槽位释放即可重试。
 nonisolated enum ProcessingGate {
     static func canStart(stageActive: Bool, polishing: Bool) -> Bool { !stageActive && !polishing }

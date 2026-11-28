@@ -263,7 +263,8 @@ actor SpeakerEngine {
 
     /// 超长录音走这里：按 framePosition 逐窗读盘，一窗算完立刻释放 PCM，峰值内存不随录音时长增长。
     /// 时间轴始终按绝对样本下标换算，和一次性读入再分窗的结果对齐。
-    func diarizeStreaming(_ url: URL, numClusters: Int = -1, threshold: Float = 0.5, numThreads: Int = 1) throws -> [DiarizedSegment] {
+    func diarizeStreaming(_ url: URL, numClusters: Int = -1, threshold: Float = 0.5, numThreads: Int = 1,
+                          onProgress: (@Sendable (Double) -> Void)? = nil) throws -> [DiarizedSegment] {
         let segURL = Self.modelFile(Self.segmentationName)
         let embURL = Self.modelFile(Self.embeddingCAMPPName)
         guard FileManager.default.fileExists(atPath: segURL.path),
@@ -279,6 +280,8 @@ actor SpeakerEngine {
         var windows: [WindowLinker.Window] = []
         var start: AVAudioFramePosition = 0
         var index = 0
+        let totalWindows = max(1, Int((file.length + Int64(stepFrames) - 1) / Int64(stepFrames)))
+        func reportWindow() { onProgress?(min(1, Double(index + 1) / Double(totalWindows))) }
         while start < file.length {
             let count = AVAudioFrameCount(min(Int64(windowFrames), file.length - start))
             file.framePosition = start
@@ -293,6 +296,7 @@ actor SpeakerEngine {
                 let regions = detectSpeechRegions(samples)
                 if regions.isEmpty {
                     start += Int64(stepFrames); index += 1
+                    reportWindow()
                     continue
                 }
                 fed = Self.masking(samples, to: regions)
@@ -322,6 +326,7 @@ actor SpeakerEngine {
                 cutAt: start + Int64(count) >= file.length ? nil : t0 + Self.windowSeconds))
             start += Int64(stepFrames)
             index += 1
+            reportWindow()
         }
         let linked = WindowLinker.merge(windows) { Self.cosine($0, $1) }
         return Self.markOverlaps(linked.map { DiarizedSegment(start: $0.start, end: $0.end, speaker: $0.speaker) })

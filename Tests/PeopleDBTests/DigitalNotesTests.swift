@@ -56,6 +56,27 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertNil(NoteTimestamp.first("没有时间戳的原话"))
     }
 
+    func testImportJobCreateUpdateCleanupUsesOneID() {
+        var jobs: [ImportJob] = []
+        let job = ImportJob(name: "normal.wav")
+        jobs.append(job)
+        jobs[0].progress = 0.42
+        XCTAssertEqual(jobs.first?.id, job.id)
+        XCTAssertEqual(jobs.first?.progress, 0.42)
+        jobs.removeAll { $0.id == job.id }
+        XCTAssertTrue(jobs.isEmpty, "任务结束后必须归零，坏文件和重试同理")
+    }
+
+    func testProgressNeverGoesBackwardsAndLateDownloadIsIgnored() {
+        XCTAssertEqual(ProgressGate.apply(0.3, after: 0.2), 0.3)
+        XCTAssertEqual(ProgressGate.apply(0.2, after: 0.3), 0.3)   // 乱序响应被钳住
+        XCTAssertEqual(ProgressGate.apply(0.9, after: nil), 0.9)
+        XCTAssertNil(ProgressGate.apply(nil, after: 0.8))         // 未知进度进等待态
+        XCTAssertTrue(ProgressGate.isDownloadCallback(phase: "下载音轨"))
+        XCTAssertFalse(ProgressGate.isDownloadCallback(phase: "正在转换音频格式"))
+        XCTAssertFalse(ProgressGate.isDownloadCallback(phase: "校验完成"))
+    }
+
     func testProcessingGateIsMutuallyExclusiveAndReleasesForRetry() {
         XCTAssertTrue(ProcessingGate.canStart(stageActive: false, polishing: false))
         XCTAssertFalse(ProcessingGate.canStart(stageActive: true, polishing: false))

@@ -400,15 +400,24 @@ extension BeanStore {
             // 本次请求的待提交风格优先；失败后 pending 保留，重试仍用同一模板。
             let params = noteParams(for: rec, pending: pendingNoteStyles[id])
             do {
-                let prepared = try await Analyzer.prepareAnalysisMaterial(transcript: transcript,
-                                                                           segments: recSegments,
-                                                                           cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
-                    try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
-                        let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config,
-                                                                    isMaterial: params.isMaterial, todoMode: params.todoMode)
-                        return (res.content, res.usage)
-                    }
-                }
+                let prepared = try await Analyzer.prepareAnalysisMaterial(
+                    transcript: transcript,
+                    segments: recSegments,
+                    cloud: lightAnalysisUsesCloud,
+                    summarizeWith: { chunkIndex, chunk in
+                        try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
+                            let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config,
+                                                                        isMaterial: params.isMaterial, todoMode: params.todoMode)
+                            return (res.content, res.usage)
+                        }
+                    },
+                    onProgress: { [weak self] done in
+                        let next = 0.10 + 0.70 * done
+                        Task { @MainActor [weak self] in
+                            guard let self, case .analyzing(let old)? = self.stages[id] else { return }
+                            self.stages[id] = .analyzing(ProgressGate.apply(next, after: old))
+                        }
+                    })
                 let material = flagged.isEmpty ? prepared : prepared
                     + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n"
                     + flagged.map { "- " + $0 }.joined(separator: "\n")
@@ -1469,13 +1478,16 @@ extension BeanStore {
         let id = allocateRecordingID()
         defer { reservedImportIDs.remove(id) }
         let dest = wavURL(id)
-        let jobID = UUID()
-        importJobs.append(ImportJob(name: name))
+        // 创建、更新、清理必须用同一个 id：直接复用 ImportJob 自带的 id。
+        let importJob = ImportJob(name: name)
+        let jobID = importJob.id
+        importJobs.append(importJob)
         defer { importJobs.removeAll { $0.id == jobID } }
         let report: @Sendable (Double?) -> Void = { [weak self] p in
             Task { @MainActor in
                 if let k = self?.importJobs.firstIndex(where: { $0.id == jobID }) {
-                    self?.importJobs[k].progress = p
+                    let previous = self?.importJobs[k].progress
+                    self?.importJobs[k].progress = ProgressGate.apply(p, after: previous)
                     if p == nil { self?.importJobs[k].phase = "正在转换音频格式（等待模型/工具）" }
                 }
             }
