@@ -1,4 +1,8 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+import UniformTypeIdentifiers
+#endif
 
 /// 「人物」：从录音里分出的人建成的通讯录。左边是人物列表，右边是选中人物的详情。
 struct PeopleView: View {
@@ -17,6 +21,7 @@ struct PeopleView: View {
     @State private var importingFor: Person?
     // 合并
     @State private var mergingInto: Person?
+    @State private var avatarPicker: Person?
     // 新建联系人
     @State private var addingPerson = false
     @State private var addName = ""
@@ -53,7 +58,8 @@ struct PeopleView: View {
                 if first.status == .pending { showPending = true }
             }
         }
-        .onChange(of: selected) { _, v in nav.selectedPersonID = v }
+        .onChange(of: selected) { _, v in nav.selectedPersonID = v; namingText = "" }
+        .onChange(of: store.pendingPeople.count) { _, count in if count == 0 { showPending = false } }
         .sheet(item: $naming) { person in
             nameSheet(person)
         }
@@ -126,7 +132,12 @@ struct PeopleView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         if showPending {
+                            Text("待认识的声音").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warm400)
+                                .padding(.horizontal, 12).padding(.top, 4)
                             ForEach(pending) { p in row(p) }
+                            Divider().padding(.horizontal, 12).padding(.vertical, 4)
+                            Text("联系人").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warm400)
+                                .padding(.horizontal, 12)
                             }
                             ForEach(confirmed) { p in row(p) }
                             meRow
@@ -170,7 +181,7 @@ struct PeopleView: View {
         let on = selected == p.id
         return Button { selected = p.id } label: {
             HStack(spacing: 10) {
-                avatar(p, size: 32)
+                PersonAvatar(person: p, size: 32)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Text(p.isMe ? "我" : (p.displayName.isEmpty ? String(localized: "未记名 \(p.strangerLabel)") : p.displayName))
@@ -210,21 +221,6 @@ struct PeopleView: View {
         }
     }
     
-    private func avatar(_ p: Person, size: CGFloat) -> some View {
-        let pending = p.status == .pending
-        let color = pending ? Theme.warm500 : Theme.speakers[abs(p.colorIndex) % Theme.speakers.count]
-        let fill = pending ? Theme.warm200.opacity(0.8) : color.opacity(0.14)
-        let stroke = pending ? Theme.warm400.opacity(0.6) : color.opacity(0.35)
-        let dash: [CGFloat] = pending ? [3, 2] : []
-        let initial = p.isMe ? "我" : String((p.displayName.isEmpty ? "?" : p.displayName).prefix(1))
-        return Text(initial)
-            .font(.system(size: size * 0.42, weight: .semibold))
-            .foregroundStyle(color.opacity(0.9))
-            .frame(width: size, height: size)
-            .background(fill, in: .circle)
-            .overlay(Circle().strokeBorder(stroke, style: StrokeStyle(lineWidth: 1, dash: dash)))
-    }
-
     // MARK: 右栏
 
     @ViewBuilder private var detailPane: some View {
@@ -260,12 +256,79 @@ struct PeopleView: View {
         }
     }
 
+    private func presetAvatar(_ p: Person, _ n: Int) -> PersonAvatar {
+        var variant = p
+        variant.avatarKey = "preset:\(n)"
+        return PersonAvatar(person: variant, size: 40)
+    }
+
+    @ViewBuilder private func avatarPopover(_ p: Person) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("选头像").font(.headline)
+            HStack(spacing: 8) {
+                #if os(macOS)
+                Button {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = true; panel.canChooseDirectories = false
+                    panel.allowsMultipleSelection = false
+                    panel.allowedContentTypes = [.png, .jpeg, .heic, .webP]
+                    panel.begin { reply in
+                        guard reply == .OK, let url = panel.url else { return }
+                        Task { @MainActor in
+                            if !store.importPersonAvatar(personID: p.id, url: url) {
+                                store.notice = store.peopleError ?? String(localized: "这张图片打不开")
+                            }
+                        }
+                    }
+                } label: { Label("本地照片…", systemImage: "photo") }
+                .buttonStyle(.bordered)
+                #endif
+                Button("恢复默认") { store.setPersonAppearance(personID: p.id, avatarKey: "") }
+                    .buttonStyle(.bordered)
+                Button("首字母") { store.setPersonAppearance(personID: p.id, avatarKey: "initial") }
+                    .buttonStyle(.bordered)
+            }
+            Divider()
+            Text("预设线稿 · DiceBear Notionists（CC0）").font(.caption).foregroundStyle(.secondary)
+            ForEach(0..<3, id: \.self) { row in
+                HStack(spacing: 8) {
+                    ForEach(0..<4, id: \.self) { col in
+                        let n = row * 4 + col + 1
+                        Button { store.setPersonAppearance(personID: p.id, avatarKey: "preset:\(n)") } label: {
+                            presetAvatar(p, n)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            Divider()
+            Text("暖色板").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                ForEach(0..<Theme.speakers.count, id: \.self) { i in
+                    Button {
+                        store.setPersonAppearance(personID: p.id, avatarKey: p.avatarKey, colorIndex: i)
+                    } label: {
+                        Circle().fill(Theme.speakers[i]).frame(width: 20, height: 20)
+                            .overlay(Circle().strokeBorder(.primary.opacity(p.colorIndex == i ? 0.7 : 0), lineWidth: 2))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+    }
+
     private func header(_ p: Person) -> some View {
         HStack(alignment: .center, spacing: 14) {
-            avatar(p, size: 56)
+            Button { avatarPicker = p } label: { PersonAvatar(person: p, size: 56) }
+                .buttonStyle(.plain).help("更换头像")
+                .popover(isPresented: Binding(get: { avatarPicker?.id == p.id }, set: { if !$0 { avatarPicker = nil } })) {
+                    avatarPopover(p).frame(width: 268)
+                }
             VStack(alignment: .leading, spacing: 4) {
                 if p.status == .confirmed, !p.isMe {
                     RenameField(initial: p.displayName, id: p.id) { name in store.renamePerson(id: p.id, to: name) }
+                        .id(p.id)
                         .font(.system(size: 22, weight: .bold, design: .rounded))
                 } else {
                     Text(p.isMe ? "我" : (p.displayName.isEmpty ? String(localized: "未记名 \(p.strangerLabel)") : p.displayName))
@@ -287,10 +350,10 @@ struct PeopleView: View {
             if p.status == .confirmed {
             Menu {
             Button { importingFor = p } label: { Label("导入声音样本", systemImage: "waveform.badge.plus") }
-            if !p.isMe {
             Button { mergingInto = p } label: { Label("合并到这张卡…", systemImage: "arrow.triangle.merge") }
             Button { store.undoLastMerge() } label: { Label("撤销上次合并", systemImage: "arrow.uturn.backward") }
             Divider()
+            if !p.isMe {
             Button(role: .destructive) { store.deletePerson(id: p.id) } label: { Label("删除人物", systemImage: "trash") }
             } else {
             Divider()
@@ -339,6 +402,10 @@ struct PeopleView: View {
                     .buttonStyle(.glassProminent).tint(Theme.accent).disabled(namingText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             HStack(spacing: 10) {
+                Button { if let me = store.claimPendingAsMe(personID: p.id) { selected = me } } label: {
+                    Label("这是我", systemImage: "person.fill.checkmark")
+                }
+                .buttonStyle(.glassProminent).tint(Theme.accent)
                 Button { linking = p } label: { Label("关联已有联系人", systemImage: "person.crop.circle.badge.checkmark") }
                     .buttonStyle(.bordered)
                 Button { store.ignorePerson(id: p.id) } label: { Label("以后不提示", systemImage: "eye.slash") }
@@ -483,7 +550,8 @@ struct PeopleView: View {
             }
             .buttonStyle(.plain).help("从这里听")
             VStack(alignment: .leading, spacing: 2) {
-                Button { nav.openTranscript(recording: row.recordingID, start: row.start, fromPerson: person.id) } label: {
+                Button { nav.openTranscript(recording: row.recordingID, start: row.start, end: row.end,
+                                            localSpeaker: row.localSpeaker, fromPerson: person.id) } label: {
                 Text(row.title).font(.callout.weight(.medium)).foregroundStyle(Theme.warm900).lineLimit(1)
                 }
                 .buttonStyle(.plain).help("去文字稿看这句")
@@ -541,16 +609,38 @@ struct PeopleView: View {
     private func linkSheet(_ p: Person) -> some View {
         VStack(spacing: 12) {
             Text("关联已有联系人").font(.headline)
-            Picker("联系人", selection: Binding(get: { UUID?.none }, set: { target in
-                if let target { store.mergePeople(primary: target, secondary: p.id) }
-                linking = nil
-            })) {
-                Text("选择一位").tag(UUID?.none)
-                ForEach(store.confirmedPeople) { c in Text(c.displayName).tag(UUID?.some(c.id)) }
+            Text("把这张待认识卡并入选中的主卡，样本和发言归属都跟着过去，可撤销。")
+                .font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let me = store.mePerson, me.id != p.id {
+                        linkRow(me, "我（我的声音）", secondary: p)
+                    }
+                    ForEach(store.confirmedPeople.filter { $0.id != p.id }) { c in
+                        linkRow(c, c.displayName, secondary: p)
+                    }
+                }
             }
+            .frame(minHeight: 120, maxHeight: 320)
             Button("取消") { linking = nil }.buttonStyle(.bordered)
         }
-        .padding(20).frame(minWidth: 300)
+        .padding(20).frame(minWidth: 320)
+    }
+
+    private func linkRow(_ target: Person, _ title: String, secondary: Person) -> some View {
+        Button {
+            store.mergePeople(primary: target.id, secondary: secondary.id)
+            linking = nil
+            selected = target.id
+        } label: {
+            HStack(spacing: 10) {
+                PersonAvatar(person: target, size: 28)
+                Text(title).font(.callout).foregroundStyle(Theme.warm700)
+                Spacer()
+            }
+            .padding(8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var addPersonSheet: some View {
@@ -638,26 +728,43 @@ struct PeopleView: View {
         String(format: "%.1f 秒", Double(max(0, s.endMs - s.startMs)) / 1000)
     }
 
+    private func mergeRow(_ other: Person, into primary: Person) -> some View {
+        Button {
+            store.mergePeople(primary: primary.id, secondary: other.id)
+            mergingInto = nil
+            selected = primary.id
+        } label: {
+            HStack(spacing: 10) {
+                PersonAvatar(person: other, size: 28)
+                Text(other.displayName.isEmpty ? String(localized: "未记名 \(other.strangerLabel)") : other.displayName)
+                    .font(.callout).foregroundStyle(Theme.warm700)
+                Spacer()
+            }
+            .padding(8).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func mergeSheet(_ p: Person) -> some View {
         VStack(spacing: 12) {
             Text("合并到「\(p.displayName)」").font(.headline)
             Text("把另一张卡并进来：样本、发言与资料都归到这张卡，原卡删除，可撤销。").font(.callout).foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(store.confirmedPeople.filter { $0.id != p.id }) { c in
-                        Button { store.mergePeople(primary: p.id, secondary: c.id); mergingInto = nil } label: {
-                            HStack { Text(c.displayName); Spacer() }
-                                .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                    let others = store.pendingPeople.filter { $0.id != p.id }
+                    if !others.isEmpty {
+                        Text("待认识的声音").font(.caption).foregroundStyle(Theme.warm400).padding(.horizontal, 8)
+                        ForEach(others) { c in mergeRow(c, into: p) }
+                        Divider().padding(.vertical, 4)
                     }
-                    if store.confirmedPeople.filter({ $0.id != p.id }).isEmpty {
-                        Text("没有其它可合并的联系人。").font(.callout).foregroundStyle(.secondary)
+                    Text("已有联系人").font(.caption).foregroundStyle(Theme.warm400).padding(.horizontal, 8)
+                    ForEach(store.confirmedPeople.filter { $0.id != p.id }) { c in mergeRow(c, into: p) }
+                    if store.confirmedPeople.filter({ $0.id != p.id }).isEmpty, others.isEmpty {
+                        Text("没有其它可合并的人物。").font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
-            .frame(minHeight: 120)
+            .frame(minHeight: 120, maxHeight: 340)
             HStack { Spacer(); Button("取消") { mergingInto = nil }.buttonStyle(.bordered) }
         }
         .padding(20).frame(minWidth: 320)
@@ -679,6 +786,7 @@ private struct RenameField: View {
             .onSubmit { onCommit(text) }
             .onChange(of: focused) { _, f in if !f { onCommit(text) } }
             .onChange(of: initial) { _, v in if !focused { text = v } }
+            .onChange(of: id) { _, _ in text = initial; focused = false }
             .onAppear { text = initial }
     }
 }

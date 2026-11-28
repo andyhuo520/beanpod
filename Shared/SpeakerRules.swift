@@ -94,6 +94,30 @@ nonisolated enum SpeechIntelligibility {
     }
 }
 
+// MARK: - 人物交互的纯决策（可单测）
+
+nonisolated enum PersonInteractionRules {
+    enum RenameAction: Equatable { case writePerson, myVoiceHint, localOnly }
+
+    /// 文字稿改名：绑定「我」不改名；pending/confirmed 写回人物库；未绑定只改本条标签。
+    static func renameAction(status: PersonStatus?, isMe: Bool, hasPerson: Bool) -> RenameAction {
+        guard hasPerson, let status else { return .localOnly }
+        if isMe { return .myVoiceHint }
+        switch status {
+        case .pending, .confirmed: return .writePerson
+        case .ignored: return .localOnly
+        }
+    }
+
+    enum ClaimAction: Equatable { case mergeInto(UUID), createMeThenMerge, unavailable }
+
+    static func claimAction(meID: UUID?, dbReady: Bool, isPending: Bool) -> ClaimAction {
+        guard dbReady, isPending else { return .unavailable }
+        if let meID { return .mergeInto(meID) }
+        return .createMeThenMerge
+    }
+}
+
 // MARK: - 无分析模型时的场景兜底
 
 nonisolated enum FallbackSceneRule {

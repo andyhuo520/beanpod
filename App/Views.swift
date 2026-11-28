@@ -53,6 +53,8 @@ final class Navigator {
     struct TranscriptTarget: Equatable {
         var recording: UInt32
         var start: TimeInterval?
+        var end: TimeInterval?
+        var localSpeaker: Int?
     }
     var pendingTranscriptTarget: TranscriptTarget?
     /// 从人物页跳到文字稿后，「返回」要回到的人和页面。
@@ -60,12 +62,19 @@ final class Navigator {
     var returnPersonID: UUID?
     
     func open(_ id: UInt32) { route = .all; selection = id }
-    
+
+    /// 从文字稿/纪要直达人物页并选中那位。
+    func openPerson(_ id: UUID) {
+        selectedPersonID = id
+        route = .people
+    }
+
     /// 从人物页跳到某条录音的文字稿（切到文字稿页签、滚到并高亮目标句）。
-    func openTranscript(recording id: UInt32, start: TimeInterval?, fromPerson personID: UUID?) {
+    func openTranscript(recording id: UInt32, start: TimeInterval?, end: TimeInterval? = nil,
+                        localSpeaker: Int? = nil, fromPerson personID: UUID?) {
         returnRoute = route
         returnPersonID = personID
-        pendingTranscriptTarget = TranscriptTarget(recording: id, start: start)
+        pendingTranscriptTarget = TranscriptTarget(recording: id, start: start, end: end, localSpeaker: localSpeaker)
         route = .all
         selection = id
     }
@@ -1431,6 +1440,8 @@ struct RecordingDetail: View {
     @State private var tab = 0
     /// 从人物页跳过来时要高亮的句子。
     @State private var targetStart: TimeInterval?
+    @State private var targetEnd: TimeInterval?
+    @State private var targetSpeaker: Int?
     
     var body: some View {
         VStack(spacing: 0) {
@@ -1449,7 +1460,8 @@ struct RecordingDetail: View {
                         if recording.transcript != nil {
                             switch tab {
                             case 0: NotesView(recording: recording)
-                            case 1: TranscriptView(recording: recording, targetStart: targetStart)
+                            case 1: TranscriptView(recording: recording, targetStart: targetStart,
+                                                    targetEnd: targetEnd, targetSpeaker: targetSpeaker)
                             default: RewriteView(recording: recording)
                             }
                             } else if store.stages[recording.id] == nil {
@@ -1508,7 +1520,10 @@ struct RecordingDetail: View {
     @ViewBuilder private var returnBar: some View {
         if nav.returnPersonID != nil, nav.returnRoute == .people {
             let name = nav.returnPersonID.flatMap { pid in store.people.first(where: { $0.id == pid }) }
-                .map { $0.displayName.isEmpty ? String(localized: "未记名 \($0.strangerLabel)") : $0.displayName } ?? String(localized: "人物")
+                .map { $0.displayName.isEmpty ? String(localized: "未记名 \($0.strangerLabel)") : $0.displayName }
+                // 原人物已因合并被删：跟着 merge_log 找到幸存主卡；找不到就安全降级。
+                ?? nav.returnPersonID.flatMap { survivingName(for: $0) }
+                ?? String(localized: "人物")
             Button { nav.backToPerson() } label: {
                 Label("返回 \(name)", systemImage: "arrow.left")
                     .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.warm700)
@@ -1521,12 +1536,21 @@ struct RecordingDetail: View {
         }
     }
     
+    /// 返回条名字：原卡被合并删掉时从尚未撤销的 merge_log 找幸存主卡。
+    private func survivingName(for pid: UUID) -> String? {
+        guard let db = store.peopleDB, let logs = try? db.pendingMergeLogs(),
+              let log = logs.first(where: { $0.secondary == pid }) else { return nil }
+        return store.people.first(where: { $0.id == log.primary })?.displayName
+    }
+
     /// 人物页带着时间点跳过来：切到文字稿、把目标句交给 TranscriptView 高亮。
     private func consumeTranscriptTarget() {
         guard let t = nav.pendingTranscriptTarget, t.recording == recording.id else { return }
         nav.pendingTranscriptTarget = nil
         tab = 1
         targetStart = t.start
+        targetEnd = t.end
+        targetSpeaker = t.localSpeaker
     }
 
     /// 顶上一块：场景、时间、一排工具；下面是标题和三个页签。
@@ -2074,6 +2098,7 @@ struct RewriteView: View {
 
 struct NotesView: View {
     @Environment(BeanStore.self) private var store
+    @Environment(Navigator.self) private var nav
     let recording: Recording
 
     var body: some View {
@@ -2126,7 +2151,7 @@ struct NotesView: View {
             if !recording.tags.isEmpty || !recording.people.isEmpty {
                 // 人物和标签多的时候一行放不下：换行排，不能挤在一行里把字压成竖排（issue #2）
                 FlowLayout(spacing: 6) {
-                    ForEach(recording.people, id: \.self) { p in chip(p, "person.fill") }
+                    ForEach(recording.people, id: \.self) { p in personChip(p) }
                     ForEach(recording.tags, id: \.self) { t in chip(t, "number") }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2145,6 +2170,21 @@ struct NotesView: View {
                 }
             }
             Text(credits).font(.system(size: 11)).foregroundStyle(Theme.warm500)
+        }
+    }
+
+    /// 纪要人物芯片：能唯一定位到已确认人物时点一下直达人物页。
+    @ViewBuilder private func personChip(_ text: String) -> some View {
+        let byUtterance = ((try? store.peopleDB?.listUtterances(recordingID: recording.id)) ?? [])
+            .compactMap { $0.personID }
+            .first { pid in store.people.first(where: { $0.id == pid })?.displayName == text }
+        let named = store.people.filter { $0.status == .confirmed && $0.displayName == text }
+        let pid = byUtterance ?? (named.count == 1 ? named.first?.id : nil)
+        if let pid {
+            Button { nav.openPerson(pid) } label: { chip(text, "person.fill") }
+                .buttonStyle(.plain).help("打开「\(text)」的人物页")
+        } else {
+            chip(text, "person.fill")
         }
     }
 
@@ -2167,9 +2207,12 @@ struct NotesView: View {
 
 struct TranscriptView: View {
 @Environment(BeanStore.self) private var store
+@Environment(Navigator.self) private var nav
 let recording: Recording
 /// 从人物页跳过来时要滚到并高亮的句子开头。
 var targetStart: TimeInterval? = nil
+var targetEnd: TimeInterval? = nil
+var targetSpeaker: Int? = nil
 @State private var showClean = true
     @State private var editing = false
     @State private var replacing = false
@@ -2311,8 +2354,8 @@ var targetStart: TimeInterval? = nil
                         .id(seg.start)
                     }
                 }
-                .onAppear { jump(to: targetStart, proxy: proxy) }
-                .onChange(of: targetStart) { _, t in jump(to: t, proxy: proxy) }
+                .onAppear { jump(to: targetStart, end: targetEnd, speaker: targetSpeaker, proxy: proxy) }
+                .onChange(of: targetStart) { _, t in jump(to: t, end: targetEnd, speaker: targetSpeaker, proxy: proxy) }
                 // 跟着播放滚：只有当前句换了才滚，同一句内推进不会重排整个列表。
                 .onChange(of: active) { _, i in
                     guard follow, !editing, let i, store.isPlaying else { return }
@@ -2336,10 +2379,32 @@ var targetStart: TimeInterval? = nil
     // MARK: 逐句回听
 
     /// 滚到目标句并高亮两秒半，让人看清是从人物页哪一句跳过来的。
-    private func jump(to start: TimeInterval?, proxy: ScrollViewProxy) {
+    private func jump(to start: TimeInterval?, end: TimeInterval?, speaker: Int?, proxy: ScrollViewProxy) {
         guard let start, !recording.segments.isEmpty else { return }
-        // 命中「目标时间所在的那句」：last start <= start；落在区间内不会跳到下一句，末句也能命中。
-        guard let idx = index(at: start) ?? (start < recording.segments[0].start ? 0 : nil) else { return }
+        var idx: Int?
+        // ① 同说话人且与 [start, end] 区间相交，重叠最大的一句。
+        if let speaker, let end {
+            var bestOverlap = 0.0
+            for (i, seg) in recording.segments.enumerated() where seg.speaker == speaker {
+                let s = seg.start
+                let e = seg.end ?? nextStart(i)
+                let overlap = min(e, end) - max(s, start)
+                if overlap > bestOverlap { bestOverlap = overlap; idx = i }
+            }
+        }
+        // ② 同说话人且开头最接近目标。
+        if idx == nil, let speaker {
+            var bestGap = TimeInterval.infinity
+            for (i, seg) in recording.segments.enumerated() where seg.speaker == speaker {
+                let gap = abs(seg.start - start)
+                if gap < bestGap { bestGap = gap; idx = i }
+            }
+        }
+        // ③ 兜底：目标落在某句区间内则命中该句，否则取最近的一句。
+        if idx == nil {
+            idx = index(at: start) ?? (start < recording.segments[0].start ? 0 : nil)
+        }
+        guard let idx else { return }
         let key = recording.segments[idx].start
         withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(key, anchor: .center) }
         highlight = key
@@ -2595,8 +2660,17 @@ var targetStart: TimeInterval? = nil
 
     @ViewBuilder
     private func speakerPicker(_ target: SpeakerPickerTarget) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let bound = target.localSpeaker.flatMap { try? store.peopleDB?.personID(recordingID: recording.id, localSpeaker: $0) }
+            .flatMap { pid in store.people.first(where: { $0.id == pid }) }
+        let boundName = bound.map { p in p.displayName.isEmpty ? String(localized: "未记名 \(p.strangerLabel)") : p.displayName }
+        return VStack(alignment: .leading, spacing: 8) {
             Text("这句是谁说的").font(.headline)
+            if let bound, let name = boundName {
+                Button { nav.openPerson(bound.id); speakerPickerTarget = nil } label: {
+                    Label("查看「\(name)」", systemImage: "arrow.up.right.person")
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.accent)
+            }
             // 上百位说话人/联系人也能滚动选择，底部操作不会被列表挤出弹层。
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
@@ -2645,7 +2719,7 @@ var targetStart: TimeInterval? = nil
             .frame(maxHeight: 360)
             if let n = target.localSpeaker, recording.speakers.indices.contains(n) {
                 Divider()
-                Button("改名…") { newName = recording.speakers[n]; renaming = n; speakerPickerTarget = nil }
+                Button(bound?.status == .pending ? "给 TA 记下名字…" : "改名…") { newName = recording.speakers[n]; renaming = n; speakerPickerTarget = nil }
                     .buttonStyle(.plain)
                 Button("不标记") { store.setSpeaker(recording.id, start: target.segmentStart, to: nil); speakerPickerTarget = nil }
                     .buttonStyle(.plain)

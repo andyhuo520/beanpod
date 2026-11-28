@@ -25,7 +25,7 @@ targets:
   BeanPod:
     type: application
     platform: macOS
-    sources: [App, Shared]
+    sources: [App, Shared, Shared/AvatarArt]
     dependencies:
       - package: BeanKit
       - package: sherpa-onnx
@@ -120,7 +120,7 @@ targets:
   BeanPodMobile:
     type: application
     platform: iOS
-    sources: [Shared, Mobile]
+    sources: [Shared, Mobile, Shared/AvatarArt]
     dependencies:
       - package: BeanKit
     info:

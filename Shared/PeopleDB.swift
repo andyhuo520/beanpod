@@ -893,6 +893,16 @@ nonisolated final class PeopleDB {
         }
     }
 
+    /// 尚未撤销的合并记录里的完整 payload，头像文件清理时用来判断旧照是否还被撤销路径引用。
+    func mergeLogPayloads() throws -> [String] {
+        guard let db else { throw Error.openFailed("not open") }
+        let stmt = try prepare("SELECT payload FROM jobs_and_audits WHERE kind='merge_log' AND payload IS NOT NULL;")
+        defer { sqlite3_finalize(stmt) }
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW { out.append(text(stmt, 0)) }
+        return out
+    }
+
     /// 尚未撤销的合并记录（供「撤销上次合并」入口）。
     func pendingMergeLogs() throws -> [(id: String, primary: UUID, secondary: UUID)] {
         guard let db else { throw Error.openFailed("not open") }

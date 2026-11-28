@@ -595,7 +595,22 @@ extension BeanStore {
     func renameSpeaker(_ id: UInt32, _ speaker: Int, to name: String) {
         guard let i = index(id), recordings[i].speakers.indices.contains(speaker) else { return }
         let n = name.trimmingCharacters(in: .whitespaces)
-        if !n.isEmpty { recordings[i].speakers[speaker] = n; saveLibrary() }
+        guard !n.isEmpty else { return }
+        // 有权威人物归属时写回人物库，否则下次同步会把名字覆盖回「未记名」。
+        if let pid = try? peopleDB?.personID(recordingID: id, localSpeaker: speaker),
+           let p = people.first(where: { $0.id == pid }) {
+            switch PersonInteractionRules.renameAction(status: p.status, isMe: p.isMe, hasPerson: true) {
+            case .myVoiceHint:
+                toast("person.fill", String(localized: "我的声音在人物页管理"))
+                return
+            case .writePerson:
+                if p.status == .pending { namePendingPerson(id: pid, name: n) }
+                else { renamePerson(id: pid, to: n) }
+            case .localOnly: break
+            }
+        }
+        recordings[i].speakers[speaker] = n
+        saveLibrary()
     }
 
     // MARK: 手动修改

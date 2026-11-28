@@ -41,4 +41,17 @@ SOFTWARE.
 https://github.com/tacshi/Soundcore
 豆仓的代码是用 Swift 独立编写的，没有使用该项目的代码；在此致谢原作者。
 
+Notionists 头像插画（Shared/AvatarArt/avatar_01.png … avatar_12.png）
+--------------------------------
+豆仓内置的 12 款默认头像来自 DiceBear 的 Notionists 插画集：
+
+  https://dicebear.com/styles/notionists
+  原作者：Zoish
+  生成接口：https://api.dicebear.com/9.x/notionists/png
+  许可：CC0 1.0 Universal（Public Domain Dedication）
+  https://creativecommons.org/publicdomain/zero/1.0/
+
+图片由上述接口按不同 seed 生成，未作二次绘制；透明底、256×256，随 App 离线打包。
+
+
 如本仓库的任何内容侵犯了你的权益，请在 GitHub Issues 中联系，确认后会及时删除或下架。

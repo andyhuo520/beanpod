@@ -1,5 +1,10 @@
 import CryptoKit
 import Foundation
+#if os(macOS)
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+#endif
 
 /// 人物库与录音库的桥接：把跨录音的人物身份投影回 `Recording.people` / `Recording.speakers`，
 /// 让纪要页底栏人物芯片、知识库人物筛选、Markdown 导出与 CLI/MCP 无需兼容层即可生效。
@@ -223,13 +228,104 @@ extension BeanStore {
     /// 删除一张人物卡（连同其样本、发言归属与资料）。
     func deletePerson(id: UUID) {
         guard let db = peopleDB else { return }
+        let oldKey = people.first(where: { $0.id == id })?.avatarKey ?? ""
         do {
             try db.deletePersonCascade(id: id)
             reloadPeople()
             syncPeopleToLibrary()
             peopleRevision += 1
+            cleanupAvatarFile(oldKey)
         } catch { peopleError = error.localizedDescription }
     }
+
+    /// 设置头像键（preset/file/initial/""），写库 + 更新内存 + 清理不再引用的旧受管照片。
+    func setPersonAppearance(personID: UUID, avatarKey: String, colorIndex: Int? = nil) {
+        guard let db = peopleDB else { return }
+        let oldKey = people.first(where: { $0.id == personID })?.avatarKey ?? ""
+        do {
+            try db.setPersonAppearance(id: personID, avatarKey: avatarKey, colorIndex: colorIndex)
+            if let k = people.firstIndex(where: { $0.id == personID }) {
+                people[k].avatarKey = avatarKey
+                if let colorIndex { people[k].colorIndex = colorIndex }
+            }
+            peopleRevision += 1
+            if oldKey != avatarKey { cleanupAvatarFile(oldKey) }
+        } catch { peopleError = error.localizedDescription }
+    }
+
+    /// 受管照片是否还被某人或某次未撤销合并引用；没有就删掉，防孤儿堆积。
+    private func avatarStillReferenced(_ fileName: String) -> Bool {
+        guard let logs = try? peopleDB?.mergeLogPayloads() else { return true }
+        return !AvatarKeyRules.isOrphan(fileName, keys: people.map(\.avatarKey), mergePayloads: logs)
+    }
+
+    private func cleanupAvatarFile(_ key: String) {
+        guard key.hasPrefix("file:") else { return }
+        let name = String(key.dropFirst(5))
+        guard !avatarStillReferenced(name) else { return }
+        try? FileManager.default.removeItem(at: dataRoot.appendingPathComponent("People/Avatars", isDirectory: true).appendingPathComponent(name))
+    }
+
+    #if os(macOS)
+    /// PNG/JPG/HEIC/WebP → 居中裁 256×256 JPEG(0.85)，原子写入受管目录；原图与 library.json 不动。
+    @discardableResult
+    func importPersonAvatar(personID: UUID, url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            peopleError = String(localized: "这张图片打不开，换一张 PNG / JPG / HEIC 试试。")
+            return false
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 256,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            peopleError = String(localized: "这张图片读不出内容，换一张试试。")
+            return false
+        }
+        let side = 256
+        let space = cg.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: space,
+                                  bitmapInfo: cg.alphaInfo.rawValue) else {
+            peopleError = String(localized: "图片处理失败，换一张试试。")
+            return false
+        }
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        let cropSide = min(w, h)
+        guard let cropped = cg.cropping(to: CGRect(x: (w - cropSide) / 2, y: (h - cropSide) / 2,
+                                                   width: cropSide, height: cropSide)) else { return false }
+        ctx.interpolationQuality = .high
+        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let squared = ctx.makeImage() else { return false }
+
+        let dir = dataRoot.appendingPathComponent("People/Avatars", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = UUID().uuidString + ".jpg"
+        let temp = dir.appendingPathComponent(name + ".tmp")
+        let final = dir.appendingPathComponent(name)
+        guard let dest = CGImageDestinationCreateWithURL(temp as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { return false }
+        CGImageDestinationAddImage(dest, squared, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            try? FileManager.default.removeItem(at: temp)
+            peopleError = String(localized: "头像没能保存，磁盘可能满了。")
+            return false
+        }
+        do {
+            if FileManager.default.fileExists(atPath: final.path) {
+                try FileManager.default.replaceItemAt(final, withItemAt: temp)
+            } else {
+                try FileManager.default.moveItem(at: temp, to: final)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            peopleError = error.localizedDescription
+            return false
+        }
+        setPersonAppearance(personID: personID, avatarKey: "file:" + name)
+        return true
+    }
+    #endif
 
     /// 这条录音参不参与「人物」。排除后不再分人、不进任何人的时间线与资料；重新处理也不会把它算进去。
     func setPeopleExcluded(recordingID: UInt32, _ excluded: Bool) {
@@ -371,6 +467,23 @@ extension BeanStore {
         } catch { peopleError = error.localizedDescription }
     }
 
+    /// 待认识声音一键认成「我」：已有「我」就直接并进去，没有就先建再并；全程入 merge_log 可撤销。
+    @discardableResult
+    func claimPendingAsMe(personID: UUID) -> UUID? {
+        guard peopleDB != nil,
+              let p = people.first(where: { $0.id == personID }), p.status == .pending else { return nil }
+        let primary: UUID
+        switch PersonInteractionRules.claimAction(meID: mePerson?.id, dbReady: peopleDB != nil, isPending: p.status == .pending) {
+        case .mergeInto(let id): primary = id
+        case .createMeThenMerge:
+            guard let meID = createPerson(name: String(localized: "我"), status: .confirmed, isMe: true) else { return nil }
+            primary = meID
+        case .unavailable: return nil
+        }
+        mergePeople(primary: primary, secondary: personID)
+        return primary
+    }
+
     /// 撤销最近一次合并（不伤合并后新增/编辑的其它内容）。
     func undoLastMerge() {
         guard let db = peopleDB, let last = (try? db.pendingMergeLogs())?.first else { return }
@@ -406,14 +519,19 @@ extension BeanStore {
         let recByID = Dictionary(uniqueKeysWithValues: recordings.filter { !$0.peopleExcluded }.map { ($0.id, $0) })
         return utts.compactMap { u in
             guard let rec = recByID[u.recordingID] else { return nil }
+            // 只取同一位本地说话人、与归属区间相交且有转写文字的句子（0 字噪声段不进时间线）。
             let segs = rec.segments.filter { seg in
-                let t = seg.start * 1000
-                return t >= Double(u.startMs) - 50 && t < Double(u.endMs)
+                guard seg.speaker == u.localSpeaker else { return false }
+                let s = seg.start * 1000
+                let e = (seg.end ?? seg.start + 0.3) * 1000
+                return s < Double(u.endMs) && e > Double(u.startMs) - 50
+                    && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
+            guard !segs.isEmpty else { return nil }
             let snippet = segs.map { $0.clean ?? $0.text }.joined(separator: " ")
             return PersonTimelineRow(id: u.id, recordingID: u.recordingID, title: rec.displayTitle,
-                                     date: rec.date, snippet: snippet, start: Double(u.startMs) / 1000,
-                                     end: Double(u.endMs) / 1000)
+                                     date: rec.date, snippet: snippet, start: segs.first?.start ?? Double(u.startMs) / 1000,
+                                     end: segs.last?.end ?? Double(u.endMs) / 1000, localSpeaker: u.localSpeaker)
         }
     }
 
@@ -475,4 +593,5 @@ nonisolated struct PersonTimelineRow: Identifiable, Equatable {
     let snippet: String
     let start: TimeInterval
     let end: TimeInterval
+    let localSpeaker: Int
 }

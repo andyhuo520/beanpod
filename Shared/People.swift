@@ -36,6 +36,26 @@ nonisolated struct Person: Identifiable, Equatable, Sendable, Codable {
     }
 }
 
+/// 头像键的纯规则（可在不启动 App 的情况下单测）。
+nonisolated enum AvatarKeyRules {
+    static let presetCount = 12
+
+    /// 空 avatarKey 按 UUID 稳定映射，跨天/改名/重启不变。
+    static func presetIndex(for id: UUID) -> Int {
+        let sum = withUnsafeBytes(of: id.uuid) { bytes in bytes.reduce(0) { $0 + Int($1) } }
+        return sum % presetCount + 1
+    }
+
+    static func managedFileName(_ key: String) -> String? {
+        key.hasPrefix("file:") ? String(key.dropFirst(5)) : nil
+    }
+
+    /// 旧照没有任何人再用、也没有未撤销合并引用时才是孤儿。
+    static func isOrphan(_ fileName: String, keys: [String], mergePayloads: [String]) -> Bool {
+        !keys.contains("file:" + fileName) && !mergePayloads.contains { $0.contains(fileName) }
+    }
+}
+
 /// 声音样本来源。
 nonisolated enum VoiceSampleSourceKind: String, Codable, Sendable {
     case recordingSpan, importedFile
