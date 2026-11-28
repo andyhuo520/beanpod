@@ -2103,6 +2103,33 @@ struct NotesView: View {
     @Environment(BeanStore.self) private var store
     @Environment(Navigator.self) private var nav
     let recording: Recording
+    @State private var styleChoice = ""
+
+    private var styleOptions: [(value: String, name: String)] {
+        if recording.isMaterial {
+            return AppSettings.MaterialNoteStyle.allCases.map { (value: $0.rawValue, name: $0.name) }
+        }
+        return AppSettings.PersonalNoteStyle.allCases.map { (value: $0.rawValue, name: $0.name) }
+    }
+
+    private var currentStyle: String {
+        recording.noteStyle ?? (recording.isMaterial
+            ? store.settings.materialNoteStyle.rawValue
+            : store.settings.personalNoteStyle.rawValue)
+    }
+
+    private var styleSwitcher: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("笔记风格", selection: $styleChoice) {
+                ForEach(styleOptions, id: \.value) { Text($0.name).tag($0.value) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            Button("按此风格重新整理") { store.reanalyze(recording.id, style: styleChoice) }
+                .buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.small)
+                .disabled(styleChoice == currentStyle || store.stages[recording.id] != nil)
+        }
+        .onAppear { if styleChoice.isEmpty { styleChoice = currentStyle } }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -2122,12 +2149,15 @@ struct NotesView: View {
 
     private var normal: some View {
         VStack(alignment: .leading, spacing: 20) {
+            styleSwitcher
             if let summary = recording.summary {
-                Card(title: String(localized: "摘要"), icon: "text.alignleft") {
+                Card(title: recording.isMaterial ? String(localized: "核心观点") : String(localized: "核心脉络"),
+                     icon: "text.alignleft") {
                     Text(MarkdownView.inline(summary)).font(.system(size: 14)).foregroundStyle(Theme.warm700).textSelection(.enabled).lineSpacing(5)
                 }
             }
-            ForEach(recording.sections) { section in
+            // 事实沉淀层
+            ForEach(recording.sections.filter { $0.kind == .fact }) { section in
                 Card(title: section.heading, icon: "checklist") {
                     ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -2136,6 +2166,43 @@ struct NotesView: View {
                         }
                     }
                 }
+            }
+            // 原话金句：时间戳可点直接跳播
+            ForEach(recording.sections.filter { $0.kind == .quote }) { section in
+                Card(title: section.heading, icon: "quote.bubble") {
+                    ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(MarkdownView.inline(item)).font(.system(size: 14)).foregroundStyle(Theme.warm700).textSelection(.enabled).lineSpacing(4)
+                            HStack(spacing: 6) {
+                                ForEach(NoteTimestamp.marks(in: item), id: \.range.lowerBound) { mark in
+                                    timestampButton(mark)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 复盘与 AI 视角：独立暖纸底 + 玫瑰红细左边框，与事实严格分区
+            let aiSections = recording.sections.filter { $0.kind == .reflection || $0.kind == .advice }
+            if !aiSections.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("AI 观察 · 仅供复盘参考", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                    ForEach(aiSections) { section in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(section.heading).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.warm900)
+                            ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
+                                Text(MarkdownView.inline(item)).font(.system(size: 13)).foregroundStyle(Theme.warm700).lineSpacing(4)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(Theme.warm100.opacity(0.65), in: .rect(cornerRadius: Theme.Radius.card))
+                        .overlay(alignment: .leading) { Rectangle().fill(Theme.accent).frame(width: 2) }
+                    }
+                }
+                .padding(12)
+                .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.card))
             }
             if !recording.todos.isEmpty {
                 Card(title: String(localized: "待办"), icon: "checkmark.square.fill") {
@@ -2176,6 +2243,14 @@ struct NotesView: View {
             }
             Text(credits).font(.system(size: 11)).foregroundStyle(Theme.warm500)
         }
+    }
+
+    private func timestampButton(_ mark: NoteTimestamp.Mark) -> some View {
+        Button { store.play(recording.id, at: mark.seconds) } label: { Text(mark.text) }
+            .buttonStyle(.plain)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(Theme.accent)
+            .help("跳到 \(mark.text)")
     }
 
     /// 当前录音的人物名 → 人物 id：优先本录音的发言归属，其次无重名歧义的姓名匹配。

@@ -115,9 +115,17 @@ nonisolated enum Analyzer {
 
     // MARK: 整理
 
-    static func summarizeChunk(index: Int, chunk: String, config: LLMConfig) async throws -> LLMChatResult {
-        try await chatDetailed(config,
-            system: "你在帮人整理一段长录音的文字稿。这是其中第 \(index + 1) 段。用\(NotesLanguage.promptName)列出这一段里的事实、观点、数字、人名、约定和待办，每条一行，不要评论，不要编造。",
+    static func summarizeChunk(index: Int, chunk: String, config: LLMConfig,
+                               isMaterial: Bool = false,
+                               todoMode: AppSettings.TodoExtractMode = .off) async throws -> LLMChatResult {
+        let todoRule = (isMaterial || todoMode == .off)
+            ? "不要提取任何待办。"
+            : todoMode == .explicitOnly ? "只记录说话人明确口头答应别人、带动作对象的承诺，不推测待办。" : "列出这一段里明确提到的待办。"
+        let focus = isMaterial
+            ? "保留时间戳线索 [MM:SS]、关键数据、人名和双方沟通态度，供后续提炼金句与知识框架。"
+            : "保留事实、观点、数字、人名、双方沟通态度和时间戳线索。"
+        return try await chatDetailed(config,
+            system: "你在帮人整理一段长录音的文字稿。这是其中第 \(index + 1) 段。用\(NotesLanguage.promptName)列出这一段里的事实、观点、数字、人名和约定，每条一行，不要评论，不要编造。\(focus)\(todoRule)",
             user: chunk, json: false)
     }
 
@@ -157,37 +165,95 @@ nonisolated enum Analyzer {
         duration: TimeInterval,
         profession: Profession,
         fixedScene: Scene?,
-        config: LLMConfig
+        config: LLMConfig,
+        isMaterial: Bool = false,
+        personalStyle: AppSettings.PersonalNoteStyle = .digitalLife,
+        materialStyle: AppSettings.MaterialNoteStyle = .deepStudy,
+        todoMode: AppSettings.TodoExtractMode = .off,
+        customPrompt: String? = nil
     ) async throws -> DetailedAnalysis {
         let sceneGuide = Scene.allCases.map { "- \($0.rawValue)（\($0.promptName)）：\($0.definition)。栏目：\($0.headings.joined(separator: "、"))" }
             .joined(separator: "\n")
         let sceneRule = fixedScene.map { "场景已经确定是 \($0.rawValue)，不要改。" }
             ?? "先判断场景，从下面的英文代号里选一个。"
+
+        let style: String
+        if let customPrompt, !customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            style = "严格按用户的自定义要求整理：\n\(customPrompt)"
+        } else if isMaterial {
+            switch materialStyle {
+            case .deepStudy:
+                style = """
+                轨道 A · 深度知识笔记：summary 写 1–3 句核心观点（Thesis），直接讲清中心论点与适用结论；
+                sections 按内容实际逻辑自适应生成 2–4 个贴切主题栏目（如「底层模型与架构」「关键数据与对比实验」「实操路径」），kind 一律 "fact"，每条带事实依据；
+                另出一栏 kind "quote" 的原话金句（3–6 句，尽量带 [MM:SS] 或 [HH:MM:SS] 时间戳）；
+                另出一栏 kind "advice" 的「AI 延伸思考与局限」，标明 AI 视角：隐含前提、适用边界、反方观点、1–2 条可迁移启发。
+                """
+            case .teardown:
+                style = """
+                轨道 A · 内容结构拆解：summary 一句话说清内容；sections 自适应栏目拆解钩子、节奏、金句（kind "quote"）、可借用写法（kind "advice"），
+                金句尽量带时间戳；不写待办。
+                """
+            case .brief:
+                style = """
+                轨道 A · 极简速览：summary 一句话结论；sections 只出一栏 kind "fact"，列 3–5 条核心要点；金句与建议没有就省略。
+                """
+            case .custom:
+                style = "轨道 A · 外部素材笔记：只输出结论、事实要点和带时间戳的金句，不写待办。"
+            }
+        } else {
+            switch personalStyle {
+            case .digitalLife:
+                style = """
+                轨道 B · 数字人生复盘，严格分两层，绝不混写：
+                第一层「事实沉淀」：summary 写 2–4 句核心脉络（与谁、为什么事、形成什么关键结果），1–3 个自适应栏目 kind "fact"，100% 忠于原话，禁止脑补；
+                第二层「复盘与 AI 视角」：kind "reflection" 写亮点与认知沉淀，kind "advice" 写盲区提醒与 1–2 条具体可执行的改善动作。
+                信息不足或只是短闲聊时，reflection/advice 宁可留空，禁止强行说教。
+                """
+            case .workMeeting:
+                style = "轨道 B · 精简工作纪要：按场景栏目提取结论、事项与责任人，事实优先，不写 AI 评论。"
+            case .journal:
+                style = "轨道 B · 个人日记与思路整理：summary 写今天发生了什么与自己的感受，sections 用自适应栏目 kind \"fact\" 记录思路与决定；不评价、不建议。"
+            case .custom:
+                style = "轨道 B · 个人笔记：忠于原话，事实与评价分开，不写待办。"
+            }
+        }
+        let todoRule = (isMaterial || todoMode == .off)
+            ? "\"todos\" 必须固定输出空数组 []。"
+            : todoMode == .explicitOnly
+                ? "只在说话人明确口头答应别人且带动作对象时写 todos，不推测。"
+                : "把明确要做的事写进 todos，写清谁、做什么、什么时候。"
+
         let system = """
         你是录音整理助手。使用者的职业是「\(profession.promptName)」，\(profession.promptFocus)
 
         \(sceneRule)
-        \(sceneGuide)
+        场景代号参考：\(sceneGuide)
 
-        然后只输出一个 JSON 对象，不要任何别的文字：
+        \(style)
+
+        只输出一个 JSON 对象，不要任何别的文字：
         {
           "scene": "场景的英文代号",
-          "title": "\(NotesLanguage.isEnglish ? "一句话英文标题，不超过 10 个单词" : "一句话标题，不超过 18 个字")，说清这段录音是什么事",
-          "summary": "两到四句话的摘要，先说结论",
-          "sections": [{"heading": "所选场景的栏目名", "items": ["这一栏下的要点，每条一句完整的话"]}],
-          "todos": ["后续要做的事，写清谁、做什么、什么时候；没有就给空数组"],
+          "title": "\(NotesLanguage.isEnglish ? "一句话英文标题，不超过 10 个单词" : "一句话标题，不超过 18 个字")",
+          "summary": "核心观点或核心脉络，先说结论",
+          "sections": [{"heading": "贴切的自适应栏目名", "kind": "fact 或 quote 或 reflection 或 advice", "items": ["这一栏下的要点，每条一句完整的话"]}],
+          "todos": [],
           "tags": ["2 到 5 个主题标签，名词，不带 #"],
           "people": ["出现的人名或称呼；没有就给空数组"]
         }
 
         要求：
-        - sections 必须使用所选场景的栏目名，某一栏没有内容就不要输出这一栏。
+        - sections 的 heading 按真实内容命名，不要硬套固定栏目；某一栏没有内容就不输出。
+        - 事实与 AI 视角必须分开：kind "fact"/"quote" 只写原话事实，"reflection"/"advice" 才是 AI 观察。
+        - \(todoRule)
         - 只写录音里真有的内容。数字、金额、日期、人名照原样写，听不清的不要猜。
         - \(NotesLanguage.rule)
         """
         let user = "录音时长：\(promptDuration(duration))\n\n文字稿：\n\(material)"
         let res = try await chatDetailed(config, system: system, user: user, json: true)
-        let analysis = try parse(res.content, fixedScene: fixedScene, source: config.model)
+        let analysis = try parse(res.content, fixedScene: fixedScene, source: config.model,
+                                 isMaterial: isMaterial, todoMode: todoMode)
         return DetailedAnalysis(analysis: analysis, usage: res.usage, config: config)
     }
 
@@ -205,7 +271,8 @@ nonisolated enum Analyzer {
         ).analysis
     }
 
-    static func parse(_ reply: String, fixedScene: Scene?, source: String) throws -> Analysis {
+    static func parse(_ reply: String, fixedScene: Scene?, source: String,
+                      isMaterial: Bool = false, todoMode: AppSettings.TodoExtractMode = .off) throws -> Analysis {
         guard let start = reply.firstIndex(of: "{"), let end = reply.lastIndex(of: "}"),
               let obj = try? JSONSerialization.jsonObject(with: Data(reply[start...end].utf8)) as? [String: Any] else {
             throw AnalyzerError.badReply(String(localized: "不是 JSON"))
@@ -220,11 +287,14 @@ nonisolated enum Analyzer {
         let sections = (obj["sections"] as? [[String: Any]] ?? []).compactMap { s -> NoteSection? in
             let items = strings(s["items"])
             guard let heading = s["heading"] as? String, !items.isEmpty else { return nil }
-            return NoteSection(heading: heading, items: items)
+            let kind = (s["kind"] as? String).flatMap(NoteSection.Kind.init(rawValue:)) ?? .fact
+            return NoteSection(heading: heading, items: items, kind: kind)
         }
+        // 双护栏：提示词要求 + 解析时强制，素材/关闭模式绝不带出待办。
+        let parsedTodos = (isMaterial || todoMode == .off) ? [] : strings(obj["todos"])
         return Analysis(scene: scene,
                         title: String((obj["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(30)),
-                        summary: summary, sections: sections, todos: strings(obj["todos"]),
+                        summary: summary, sections: sections, todos: parsedTodos,
                         tags: Array(strings(obj["tags"]).map { $0.replacingOccurrences(of: "#", with: "") }.prefix(6)),
                         people: Array(strings(obj["people"]).prefix(12)), source: source)
     }

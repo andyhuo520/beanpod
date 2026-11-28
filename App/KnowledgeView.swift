@@ -15,10 +15,14 @@ struct KnowledgeView: View {
 
     /// 几个现成的问题：按这个人自己的录音来出，点一下就问。
     private var suggestions: [String] {
-        var out = [String(localized: "最近这几天我都聊了什么？"), String(localized: "我还有哪些答应了别人、还没做的事？")]
+        var out = [
+            String(localized: "最近这几天我的精力主要花在哪些事上？"),
+            String(localized: "最近对话里反复出现的卡点或盲区是什么？"),
+            String(localized: "最近有哪些值得沉淀的判断和经验？"),
+        ]
         if let tag = store.allTags.first?.tag { out.append(String(localized: "关于「\(tag)」都说过什么？")) }
         if let person = store.allPeople.first { out.append(String(localized: "和\(person)聊过哪些事？")) }
-        out.append(String(localized: "有哪些想法还没落实？"))
+        if !store.digests.isEmpty { out.append(String(localized: "我最近几天的复盘里，最该改的一件事是什么？")) }
         return out
     }
 
@@ -155,6 +159,21 @@ struct KnowledgeView: View {
 
     /// 没在找东西的时候：按录音一条一条摆，每条是它的摘要，不是拆碎的要点。
     @ViewBuilder private var digest: some View {
+        if !store.digests.isEmpty {
+            Text("每日数字人生复盘").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.top, 6)
+            ForEach(store.digests.values.sorted { $0.dayKey > $1.dayKey }.prefix(3)) { d in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(d.dayKey).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                    Text(d.headline).font(.callout).foregroundStyle(Theme.warm800)
+                    if let blind = d.blindSpotsAndAdvice.first {
+                        Text("盲区：\(blind)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .background(Theme.warm100.opacity(0.65), in: .rect(cornerRadius: Theme.Radius.card))
+            }
+        }
         Text("最近整理好的").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.top, 6)
         // 三张一排的摘要卡
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12, alignment: .top)], spacing: 12) {

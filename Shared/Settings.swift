@@ -59,6 +59,52 @@ final class AppSettings {
         }
     }
 
+    /// 待办提取策略：默认关闭，外部素材永远不抽待办。
+    enum TodoExtractMode: String, CaseIterable, Identifiable {
+        case off, explicitOnly, on
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .off: String(localized: "关闭（默认）")
+            case .explicitOnly: String(localized: "仅明确承诺")
+            case .on: String(localized: "开启")
+            }
+        }
+    }
+
+    /// 外部素材（链接导入）的笔记风格。
+    enum MaterialNoteStyle: String, CaseIterable, Identifiable {
+        case deepStudy, teardown, brief, custom
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .deepStudy: String(localized: "深度知识笔记")
+            case .teardown: String(localized: "内容结构拆解")
+            case .brief: String(localized: "极简速览")
+            case .custom: String(localized: "自定义提示词")
+            }
+        }
+    }
+
+    /// 个人日常录音的笔记风格。
+    enum PersonalNoteStyle: String, CaseIterable, Identifiable {
+        case digitalLife, workMeeting, journal, custom
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .digitalLife: String(localized: "数字人生复盘")
+            case .workMeeting: String(localized: "精简工作纪要")
+            case .journal: String(localized: "个人日记")
+            case .custom: String(localized: "自定义提示词")
+            }
+        }
+    }
+
+    var todoExtractMode: TodoExtractMode { didSet { save("todoExtractMode", todoExtractMode.rawValue) } }
+    var materialNoteStyle: MaterialNoteStyle { didSet { save("materialNoteStyle", materialNoteStyle.rawValue) } }
+    var personalNoteStyle: PersonalNoteStyle { didSet { save("personalNoteStyle", personalNoteStyle.rawValue) } }
+    var customMaterialPrompt: String { didSet { save("customMaterialPrompt", customMaterialPrompt) } }
+    var customPersonalPrompt: String { didSet { save("customPersonalPrompt", customPersonalPrompt) } }
     var analysisMode: AnalysisMode { didSet { save("analysisMode", analysisMode.rawValue) } }
     var appearance: Appearance { didSet { save("appearance", appearance.rawValue) } }
     var profession: Profession { didSet { save("profession", profession.rawValue) } }
@@ -151,6 +197,11 @@ final class AppSettings {
 
     init() {
         let d = UserDefaults.standard
+        todoExtractMode = TodoExtractMode(rawValue: d.string(forKey: "todoExtractMode") ?? "") ?? .off
+        materialNoteStyle = MaterialNoteStyle(rawValue: d.string(forKey: "materialNoteStyle") ?? "") ?? .deepStudy
+        personalNoteStyle = PersonalNoteStyle(rawValue: d.string(forKey: "personalNoteStyle") ?? "") ?? .digitalLife
+        customMaterialPrompt = d.string(forKey: "customMaterialPrompt") ?? ""
+        customPersonalPrompt = d.string(forKey: "customPersonalPrompt") ?? ""
         analysisMode = AnalysisMode(rawValue: d.string(forKey: "analysisMode") ?? "") ?? .auto
         #if os(macOS)
         appearance = Appearance(rawValue: d.string(forKey: "appearance") ?? "") ?? .dark

@@ -157,6 +157,14 @@ extension BeanStore {
         }
     }
 
+    /// 为单条录音切换笔记风格并重新整理；风格写入 noteStyle，下次打开沿用。
+    func reanalyze(_ id: UInt32, style: String) {
+        guard let i = index(id), recordings[i].transcript != nil, stages[id] == nil else { return }
+        recordings[i].noteStyle = style
+        saveLibrary()
+        process(id)
+    }
+
     /// 豆仓现在是不是在前台。
     static var appIsActive: Bool {
         #if os(macOS)
@@ -204,6 +212,20 @@ extension BeanStore {
     }
 
     private func index(_ id: UInt32) -> Int? { recordings.firstIndex { $0.id == id } }
+
+    /// 双轨笔记风格：外部素材与个人录音分开，用户为单条选的风格优先于全局默认。
+    private func noteParams(for rec: Recording) -> (isMaterial: Bool, personal: AppSettings.PersonalNoteStyle,
+                                                    material: AppSettings.MaterialNoteStyle,
+                                                    todoMode: AppSettings.TodoExtractMode, custom: String?) {
+        if rec.isMaterial {
+            let style = AppSettings.MaterialNoteStyle(rawValue: rec.noteStyle ?? "") ?? settings.materialNoteStyle
+            return (true, settings.personalNoteStyle, style, settings.todoExtractMode,
+                    style == .custom ? settings.customMaterialPrompt : nil)
+        }
+        let style = AppSettings.PersonalNoteStyle(rawValue: rec.noteStyle ?? "") ?? settings.personalNoteStyle
+        return (false, style, settings.materialNoteStyle, settings.todoExtractMode,
+                style == .custom ? settings.customPersonalPrompt : nil)
+    }
 
     /// 文字稿里出现过几位说话人（没分过人就是 0）。
     nonisolated static func localSpeakerCount(_ segments: [Segment]) -> Int {
@@ -367,10 +389,12 @@ extension BeanStore {
             await SpeakerEngine.shared.reset()
             #endif
             let profession = settings.profession, duration = rec.duration
+            let params = noteParams(for: rec)
             do {
                 let material = try await Analyzer.prepareAnalysisMaterial(transcript: transcript, cloud: lightAnalysisUsesCloud) { chunkIndex, chunk in
                     try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
-                        let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config)
+                        let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config,
+                                                                    isMaterial: params.isMaterial, todoMode: params.todoMode)
                         return (res.content, res.usage)
                     }
                 }
@@ -380,7 +404,12 @@ extension BeanStore {
                         duration: duration,
                         profession: profession,
                         fixedScene: fixed,
-                        config: config
+                        config: config,
+                        isMaterial: params.isMaterial,
+                        personalStyle: params.personal,
+                        materialStyle: params.material,
+                        todoMode: params.todoMode,
+                        customPrompt: params.custom
                     )
                     return (res.analysis, res.usage)
                 }
@@ -406,9 +435,10 @@ extension BeanStore {
         if !recordings[j].titleEdited, !result.title.isEmpty { recordings[j].title = result.title }
         recordings[j].summary = result.summary
         recordings[j].sections = result.sections
-        // 重新整理时保留已经勾掉的待办
+        // 已存在（含用户手动保留）的旧待办一律不清空，只保留勾选状态；关闭待办抽取不影响存量。
         let done = Set(recordings[j].todos.filter(\.done).map(\.text))
-        recordings[j].todos = result.todos.map { Todo(text: $0, done: done.contains($0)) }
+        let todoTexts = recordings[j].todos.isEmpty ? result.todos : recordings[j].todos.map(\.text)
+        recordings[j].todos = todoTexts.map { Todo(text: $0, done: done.contains($0)) }
         if !recordings[j].tagsEdited { recordings[j].tags = result.tags }   // 自己改过的标签不覆盖
         recordings[j].people = result.people
         recordings[j].analyzedBy = result.source
@@ -733,6 +763,55 @@ extension BeanStore {
         return hits
     }
 
+    func loadDigests() {
+        digests = DailyDigest.loadAll(in: dataRoot)
+    }
+
+    /// 汇总当日已分析的非素材个人录音，生成独立存储的「今日数字人生复盘」。
+    func generateDailyDigest(for date: Date = .now) async {
+        let dayKey = DailyDigest.key(for: date)
+        guard analysisAvailable, generatingDigestDay == nil else { return }
+        let cal = Calendar.current
+        let todays = recordings.filter { r in
+            guard let d = r.date, cal.isDate(d, inSameDayAs: date), r.isAnalyzed, !r.isMaterial, !r.isDictation else { return false }
+            return (r.summary ?? "").count > 4
+        }.sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
+        guard !todays.isEmpty else {
+            problem = Problem(title: String(localized: "今天还没有可复盘的录音"),
+                              detail: String(localized: "先整理一条今天录的、非素材的录音，再来生成今日复盘。"))
+            return
+        }
+        generatingDigestDay = dayKey
+        defer { generatingDigestDay = nil }
+        let material = todays.map { r in
+            let facts = r.sections.filter { $0.kind == .fact }.flatMap(\.items).joined(separator: "；")
+            let reflections = r.sections.filter { $0.kind == .reflection || $0.kind == .advice }.flatMap(\.items).joined(separator: "；")
+            return "《\(r.displayTitle)》\n事实：\(r.summary ?? "")\(facts.isEmpty ? "" : "；\(facts)")\nAI 视角：\(reflections)"
+        }.joined(separator: "\n\n")
+        let ids = todays.map(\.id)
+        do {
+            let outcome: (String, LLMTokenUsage, LLMConfig) = try await withLLM(tier: .primary) { config in
+                let system = """
+                你是克制的私人复盘顾问。只基于下面今天自己的录音记录，用简体中文输出一个 JSON 对象：
+                今日一句话总结、关键事件脉络、有效决策与认知沉淀、跨对话观察到的模式与盲区建议、明日改善聚焦。
+                信息不足就留空数组，不要编造，不说教。事实与 AI 观察分开写。
+                {"headline":"一句话总结","timeline":[],"highlights":[],"blindSpotsAndAdvice":[],"focusTomorrow":[]}
+                """
+                let res = try await Analyzer.chatDetailed(config, system: system, user: material, json: true)
+                return (res.content, res.usage, config)
+            }
+            let digest = try DailyDigest.parse(outcome.0, dayKey: dayKey, recordingIDs: ids,
+                                               source: outcome.2.model, tokens: outcome.1.totalTokens)
+            _ = DailyDigest.save(digest, in: dataRoot)
+            digests[dayKey] = digest
+            recordLLMUsage(task: .analyzeFinal, tier: .primary, config: outcome.2, recordingID: nil, usage: outcome.1)
+            addLog("今日数字人生复盘已生成：\(dayKey)")
+            toast("sparkles", String(localized: "今日复盘生成好了"))
+        } catch {
+            problem = Problem(title: String(localized: "今日复盘没生成"), detail: error.localizedDescription, action: .settings)
+        }
+    }
+
     /// 问知识库：先按问题里的字词把相关的录音挑出来，再让分析模型只根据这些材料回答。
     func ask(_ question: String) {
         guard analysisAvailable, !asking else { return }
@@ -759,13 +838,19 @@ extension BeanStore {
                     r.todos.isEmpty ? "" : "待办：" + r.todos.map { ($0.done ? "（已完成）" : "（未完成）") + $0.text }.joined(separator: "；"),
                     String((r.transcript ?? "").prefix(1500))].joined(separator: "\n"))
         }
+        // 今日/近期复盘也作为独立材料进入问答上下文，和 NoteSection 的事实/AI 视角一起被检索。
+        let digestContext = digests.values.sorted { $0.dayKey > $1.dayKey }.prefix(3).map { d in
+            (title: String(localized: "每日复盘") + " \(d.dayKey)",
+             text: "\(d.headline)\n脉络：\(d.timeline.joined(separator: "；"))\n盲区：\(d.blindSpotsAndAdvice.joined(separator: "；"))")
+        }
+        let combined = context + digestContext
         answerSources = picked.map(\.id)
         Task {
             defer { asking = false }
             let targetID = picked.count == 1 ? picked[0].id : nil
             do {
                 answer = try await withLLM(task: .ask, tier: .primary, recordingID: targetID) { config in
-                    let res = try await Analyzer.answerDetailed(question: q, context: context, config: config)
+                    let res = try await Analyzer.answerDetailed(question: q, context: combined, config: config)
                     return (res.content, res.usage)
                 }
             } catch { answer = nil; notice = error.localizedDescription }
@@ -789,8 +874,19 @@ extension BeanStore {
         if !r.tags.isEmpty { md += "tags: [\(r.tags.joined(separator: ", "))]\n" }
         if !r.people.isEmpty { md += "people: [\(r.people.joined(separator: ", "))]\n" }
         md += "---\n\n# \(r.displayTitle)\n\n"
-        if let s = r.summary { md += "\(s)\n\n" }
-        for sec in r.sections { md += "## \(sec.heading)\n\n" + sec.items.map { "- \($0)" }.joined(separator: "\n") + "\n\n" }
+        if let s = r.summary {
+            md += "## \(r.isMaterial ? String(localized: "核心观点") : String(localized: "核心脉络"))\n\n\(s)\n\n"
+        }
+        func write(_ title: String, _ kind: NoteSection.Kind) {
+            let sections = r.sections.filter { $0.kind == kind }
+            guard !sections.isEmpty else { return }
+            md += "## \(title)\n\n"
+            for sec in sections { md += "### \(sec.heading)\n\n" + sec.items.map { "- \($0)" }.joined(separator: "\n") + "\n\n" }
+        }
+        write(String(localized: "事实与要点"), .fact)
+        write(String(localized: "原话金句"), .quote)
+        write(String(localized: "复盘与 AI 视角"), .reflection)
+        write(String(localized: "复盘与 AI 视角 · 改善建议"), .advice)
         if !r.todos.isEmpty { md += "## " + String(localized: "待办") + "\n\n" + r.todos.map { "- [\($0.done ? "x" : " ")] \($0.text)" }.joined(separator: "\n") + "\n\n" }
         if !r.segments.isEmpty {
             md += "## " + String(localized: "文字稿") + "\n\n" + r.segments.map { "**\(clock($0.start))** \($0.text)" }.joined(separator: "\n\n") + "\n"

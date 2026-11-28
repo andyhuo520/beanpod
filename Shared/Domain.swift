@@ -350,9 +350,25 @@ nonisolated struct LinkJob: Identifiable, Equatable {
 }
 
 nonisolated struct NoteSection: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable, Equatable { case fact, quote, reflection, advice }
     var heading: String
     var items: [String]
-    var id: String { heading }
+    /// 旧 library.json 缺这个键时按 `.fact` 解码，保持兼容。
+    var kind: Kind = .fact
+    var id: String { "\(kind.rawValue):\(heading)" }
+
+    private enum CodingKeys: String, CodingKey { case heading, items, kind }
+
+    init(heading: String, items: [String], kind: Kind = .fact) {
+        self.heading = heading; self.items = items; self.kind = kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        heading = try c.decode(String.self, forKey: .heading)
+        items = try c.decodeIfPresent([String].self, forKey: .items) ?? []
+        kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .fact
+    }
 }
 
 nonisolated struct Todo: Codable, Equatable, Identifiable {
@@ -389,6 +405,8 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
     /// 场景是用户手动改的，重新整理时不再让模型改。
     var sceneLocked = false
     var summary: String?
+    /// 用户为这条录音选的笔记风格（素材/个人轨道的 rawValue），缺省表示尚未按新模板重整。
+    var noteStyle: String?
     var sections: [NoteSection] = []
     var todos: [Todo] = []
     var tags: [String] = []
@@ -504,7 +522,7 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case id, size, date, duration, title, titleEdited, tagsEdited, downloaded, onDevice, transcript, segments, transcribedBy, speakers, rewrites
-        case scene, sceneLocked, summary, sections, todos, tags, people, voicePeople, peopleExcluded, analyzedBy, starred, origin, source, project, translation, textOnly, marks, videos, typedInto, studyMode, study, llmTokens
+        case scene, sceneLocked, summary, noteStyle, sections, todos, tags, people, voicePeople, peopleExcluded, analyzedBy, starred, origin, source, project, translation, textOnly, marks, videos, typedInto, studyMode, study, llmTokens
     }
 
     /// 每个字段都容错读取：以后加字段，旧的记录文件照样能打开。
@@ -527,6 +545,7 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
         scene = try? c.decodeIfPresent(Scene.self, forKey: .scene)
         sceneLocked = try c.decodeIfPresent(Bool.self, forKey: .sceneLocked) ?? false
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        noteStyle = try c.decodeIfPresent(String.self, forKey: .noteStyle)
         sections = (try? c.decodeIfPresent([NoteSection].self, forKey: .sections)) ?? []
         todos = (try? c.decodeIfPresent([Todo].self, forKey: .todos)) ?? []
         tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []

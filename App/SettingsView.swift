@@ -487,6 +487,39 @@ private struct ModelsPane: View {
                 }
             }
 
+            Card(title: String(localized: "数字人生笔记"), icon: "book.closed") {
+                VStack(alignment: .leading, spacing: 10) {
+                    line(String(localized: "待办提取")) {
+                        Picker("", selection: $settings.todoExtractMode) {
+                            ForEach(AppSettings.TodoExtractMode.allCases, id: \.self) { Text($0.name).tag($0) }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    }
+                    line(String(localized: "个人录音风格")) {
+                        Picker("", selection: $settings.personalNoteStyle) {
+                            ForEach(AppSettings.PersonalNoteStyle.allCases, id: \.self) { Text($0.name).tag($0) }
+                        }
+                        .labelsHidden().fixedSize()
+                    }
+                    line(String(localized: "外部素材风格")) {
+                        Picker("", selection: $settings.materialNoteStyle) {
+                            ForEach(AppSettings.MaterialNoteStyle.allCases, id: \.self) { Text($0.name).tag($0) }
+                        }
+                        .labelsHidden().fixedSize()
+                    }
+                    if settings.personalNoteStyle == .custom {
+                        TextField("个人笔记自定义提示词", text: $settings.customPersonalPrompt, axis: .vertical)
+                            .textFieldStyle(.roundedBorder).lineLimit(2...5)
+                    }
+                    if settings.materialNoteStyle == .custom {
+                        TextField("素材笔记自定义提示词", text: $settings.customMaterialPrompt, axis: .vertical)
+                            .textFieldStyle(.roundedBorder).lineLimit(2...5)
+                    }
+                    Text("默认关闭待办提取；外部素材始终不抽待办。历史待办不会被清空。")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+
             ModelCard(icon: "doc.text", title: String(localized: "整理：写纪要、回答提问"), ok: store.analysisAvailable, status: store.analysisAvailable ? String(localized: "已就绪") : String(localized: "还没选模型")) {
                 VStack(alignment: .leading, spacing: 8) {
                     Picker("用哪边的模型", selection: $settings.analysisMode) {

@@ -111,7 +111,14 @@ targets:
       - Shared/SpeakerRules.swift
       - Shared/SpeechQuality.swift
       - Shared/AvatarImageEncoder.swift
+      - Shared/Domain.swift
+      - Shared/Theme.swift
+      - Shared/Analyzer.swift
+      - Shared/DailyDigest.swift
+      - Shared/NoteTimestamp.swift
       - Tests/PeopleDBTests
+    dependencies:
+      - package: BeanKit
     settings:
       base:
         PRODUCT_NAME: PeopleDBTests

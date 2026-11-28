@@ -179,6 +179,9 @@ final class BeanStore {
     var asrAvailable = false
     var polishing: Set<UInt32> = []
     var usageEntries: [LLMUsageEntry] = []
+    /// 独立存储的今日数字人生复盘，按 dayKey 索引；不写进 library.json。
+    var digests: [String: DailyDigest] = [:]
+    var generatingDigestDay: String?
 
     // 知识库问答
     var answer: String?
@@ -355,6 +358,7 @@ final class BeanStore {
         // 人物卡上次关闭前可能改过名/合并过：启动时把录音里的说话人标签和人物名单对齐一次
         syncPeopleToLibrary()
         loadUsageLedger()
+        loadDigests()
         refreshASRAvailability()
         watchInbox()
         #if os(macOS)
