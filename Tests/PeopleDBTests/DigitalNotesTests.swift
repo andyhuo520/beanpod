@@ -168,6 +168,15 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertFalse(WaitGate.tooLong(progressAge: 5, baseline: 25))
     }
 
+    func testRedownloadReferenceDurationUsesMetadataNotCandidate() {
+        let info = #"{"duration":120,"title":"stub","webpage_url":"https://example.org/v/A"}"#.data(using: .utf8)
+        let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n测试字幕\n\n00:01:55.000 --> 00:02:00.000\n测试字幕内容\n\n"
+        // 旧音频实测 45 秒、候选实测 45 秒；标称 120 秒、字幕末句 120 秒必须胜出。
+        XCTAssertEqual(LinkMetadata.referenceDuration(infoJSON: info, vtt: vtt, oldAudioDuration: 45), 120)
+        // 缺 metadata 时用旧音频实测值作为基准。
+        XCTAssertEqual(LinkMetadata.referenceDuration(infoJSON: nil, vtt: nil, oldAudioDuration: 45), 45)
+    }
+
     func testWindowCompletionFractionUsesCompletedCount() {
         XCTAssertEqual(Double(1) / Double(2), 0.5)   // 首窗 1/2
         XCTAssertEqual(Double(2) / Double(2), 1)      // 末窗 1

@@ -118,6 +118,7 @@ targets:
       - Shared/Analyzer.swift
       - Shared/DailyDigest.swift
       - Shared/NoteTimestamp.swift
+      - Shared/LinkMetadata.swift
       - Tests/PeopleDBTests
     dependencies:
       - package: BeanKit

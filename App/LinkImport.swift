@@ -204,30 +204,56 @@ extension BeanStore {
             problem = Problem(title: String(localized: "音频没下下来"), detail: String(localized: "原链接这次没拿到声音。文字稿和笔记都留着，可以过一会儿再试。"))
             return
         }
-        let expected = await Self.probeDurationAsync(audio)
+        // 校验依据：info.json 标称时长、字幕末句、旧音频实测时长三者取最大；候选实测值不参与"原片"基准。
+        let expected = await Self.referenceDuration(work: work, oldAudio: wavURL(id))
         let dest = wavURL(id)
+        let temp = dest.deletingLastPathComponent()
+            .appendingPathComponent(".\(dest.lastPathComponent).redownload.\(UUID().uuidString).wav.tmp")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let res: WAVWriteResult
         do {
-            let res = try await Task.detached(priority: .userInitiated) {
-                try AudioStream.transcodeToMono16kWAV(from: audio, to: dest, minSamples: 1601)
+            res = try await Task.detached(priority: .userInitiated) {
+                try AudioStream.transcodeToMono16kWAV(from: audio, to: temp, minSamples: 1601)
             }.value
-            if let i = recordings.firstIndex(where: { $0.id == id }) {
-                recordings[i].duration = res.duration
-                recordings[i].downloaded = true
-                saveLibrary()
-            }
-            if let expected, expected >= 60, res.duration < expected * 0.85 {
-                addLog("素材 \(id) 重新下载后音频仍不完整：\(Int(res.duration))s / 原片 \(Int(expected))s")
-                problem = Problem(
-                    title: String(localized: "音频仍不完整：仅拿到 \(Int(res.duration)) 秒 / 原片 \(Int(expected)) 秒"),
-                    detail: String(localized: "已经换线路重下过一次，仍然缺了一截。笔记和字幕都保留着，可以稍后再试。")
-                )
+        } catch {
+            problem = Problem(title: String(localized: "音频没能转换"), detail: String(localized: "旧音频和笔记都留着，可以再试一次。\n\(error.localizedDescription)"))
+            return
+        }
+        // 候选先落到临时文件：读不出来或时长不足时，旧 WAV 与库内时长都不动。
+        let measured = await Self.probeDurationAsync(temp) ?? res.duration
+        if let expected, expected >= 60, measured < expected * 0.85 {
+            problem = Problem(
+                title: String(localized: "音频仍不完整：仅拿到 \(Int(measured)) 秒 / 原片 \(Int(expected)) 秒"),
+                detail: String(localized: "旧音频、标题、纪要、字幕和重点标记都保留着，可以在素材详情里再点「重新下载音频」。")
+            )
+            return
+        }
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.replaceItemAt(dest, withItemAt: temp)
             } else {
-                addLog("素材 \(id) 音频重新下载完成：\(Int(res.duration))s" + (expected.map { " / 原片 \(Int($0))s" } ?? ""))
-                toast("checkmark.circle.fill", String(localized: "音频补好了，笔记和字幕都留着"))
+                try FileManager.default.moveItem(at: temp, to: dest)
             }
         } catch {
-            problem = Problem(title: String(localized: "音频没能转换"), detail: error.localizedDescription)
+            problem = Problem(title: String(localized: "音频没能替换"), detail: String(localized: "旧音频和笔记都留着，可以再试一次。\n\(error.localizedDescription)"))
+            return
         }
+        if let i = recordings.firstIndex(where: { $0.id == id }) {
+            recordings[i].duration = measured
+            recordings[i].downloaded = true
+            saveLibrary()
+        }
+        addLog("素材 \(id) 音频重新下载完成：\(Int(measured))s" + (expected.map { " / 原片 \(Int($0))s" } ?? ""))
+        toast("checkmark.circle.fill", String(localized: "音频补好了，笔记和字幕都留着"))
+    }
+
+    /// 重下时的"原片时长"基准：metadata 与旧音频实测取最大，候选音频的实测值不参与。
+    nonisolated static func referenceDuration(work: URL, oldAudio: URL) async -> Double? {
+        let files = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? []
+        let info = files.first(where: { $0.lastPathComponent.hasSuffix(".info.json") }).flatMap { try? Data(contentsOf: $0) }
+        let vtt = files.first(where: { $0.pathExtension.lowercased() == "vtt" }).flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        return LinkMetadata.referenceDuration(infoJSON: info, vtt: vtt,
+                                              oldAudioDuration: await probeDurationAsync(oldAudio))
     }
 
     nonisolated static func audioDuration(_ url: URL) -> Double? {
