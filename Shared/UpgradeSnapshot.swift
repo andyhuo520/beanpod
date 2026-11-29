@@ -128,18 +128,31 @@ nonisolated struct UpgradeSnapshot {
         // sees the last committed snapshot, including any committed WAL frames.
         let input = try open(source, flags: SQLITE_OPEN_READONLY)
         defer { sqlite3_close(input) }
-        let output = try open(destination, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-        defer { sqlite3_close(output) }
-        guard let backup = sqlite3_backup_init(output, "main", input, "main") else {
-            throw PeopleDB.Error.sql("无法建立 SQLite 快照")
+        do {
+            let output = try open(destination, flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+            defer { sqlite3_close(output) }
+            guard let backup = sqlite3_backup_init(output, "main", input, "main") else {
+                throw PeopleDB.Error.sql("无法建立 SQLite 快照")
+            }
+            let step = sqlite3_backup_step(backup, -1)
+            let finish = sqlite3_backup_finish(backup)
+            guard step == SQLITE_DONE, finish == SQLITE_OK,
+                  try strings(output, "PRAGMA journal_mode=DELETE") == ["delete"] else {
+                throw PeopleDB.Error.sql("SQLite 快照无法关闭 WAL")
+            }
         }
-        let step = sqlite3_backup_step(backup, -1)
-        let finish = sqlite3_backup_finish(backup)
-        guard step == SQLITE_DONE, finish == SQLITE_OK,
-              try strings(output, "PRAGMA journal_mode=DELETE") == ["delete"],
-              try strings(output, "PRAGMA user_version") == ["1"],
-              try strings(output, "PRAGMA integrity_check") == ["ok"],
-              try fingerprints(output) == expected else { throw PeopleDB.Error.sql("SQLite 快照核验失败") }
+        let fm = FileManager.default
+        let wal = destination.path + "-wal"
+        guard !fm.fileExists(atPath: wal) else { throw PeopleDB.Error.sql("SQLite 快照仍依赖 WAL") }
+        // Only the unpublished copy is touched here. SQLite can leave its shared-memory
+        // index after switching modes, even though the standalone database no longer uses it.
+        let shm = destination.path + "-shm"
+        if fm.fileExists(atPath: shm) { try fm.removeItem(atPath: shm) }
+        let verified = try open(destination, flags: SQLITE_OPEN_READONLY)
+        defer { sqlite3_close(verified) }
+        guard try strings(verified, "PRAGMA user_version") == ["1"],
+              try strings(verified, "PRAGMA integrity_check") == ["ok"],
+              try fingerprints(verified) == expected else { throw PeopleDB.Error.sql("SQLite 快照核验失败") }
     }
 
     private static func strings(_ db: OpaquePointer, _ sql: String) throws -> [String] {
