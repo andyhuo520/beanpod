@@ -304,7 +304,7 @@ final class BeanStore {
     var importingCount = 0
     #if os(macOS)
     @ObservationIgnored var mcpServerProcess: Process?
-    @ObservationIgnored var mcpTerminateObserver: NSObjectProtocol?
+    @ObservationIgnored var terminationObserver: NSObjectProtocol?
     var mcpServerRunning = false
     #endif
 
@@ -378,11 +378,11 @@ final class BeanStore {
         if !Self.demo {
             installCLI()
             if settings.httpMCPEnabled { startMCPServer() }
-            mcpTerminateObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.stopMCPServer()
-                    self?.flushLibrarySync()   // 300 ms 防抖窗口内的修改也在退出前落盘
-                }
+        }
+        terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushLibrarySync()   // 300 ms 防抖窗口内的修改也在退出前落盘
+                if !Self.demo { self?.stopMCPServer() }
             }
         }
         #endif

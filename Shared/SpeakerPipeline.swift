@@ -89,8 +89,8 @@ extension BeanStore {
 
     /// 路径 A：先声纹分割、提取声纹并与人物库匹配、再按「说话人切换边界 + 停顿」切块送本机 ASR。
     /// 返回带 `speaker` 与 `end` 的句子；分人区间（发言归属）幂等写入人物库，人工归属保留并重新套到新句子上。
-    func transcribeWithSpeakers(_ id: UInt32, progress: @Sendable @escaping (Double) -> Void) async throws -> [Segment] {
-        stages[id] = .diarizing(0.10)   // VAD 扫窗起点
+    func transcribeWithSpeakers(_ id: UInt32) async throws -> [Segment] {
+        stages[id] = .diarizing(0)   // VAD 扫窗起点
         let url = wavURL(id)
         let isLong = (recordings.first(where: { $0.id == id })?.duration ?? 0) > 15 * 60
         let source = isLong ? try? WindowedAudioSource(url) : nil
@@ -119,8 +119,9 @@ extension BeanStore {
         stages[id] = .diarizing(0.90)   // Pyannote 完成，声纹提取收尾
         let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
-        // 声纹引擎释放后显式切到转写，不让阶段停在「分人 90%」。
-        stages[id] = .transcribing(0)
+        // 先完成分人，再等待首个转写片段。
+        stages[id] = .diarizing(1)
+        stages[id] = .transcribing(nil)
 
         var segments: [Segment] = []
         let server = settings.llamaServerPath
@@ -128,7 +129,7 @@ extension BeanStore {
         let runs = Self.speakerRuns(diar)
         for (n, run) in runs.enumerated() {
             try Task.checkCancellation()
-            progress(Double(n) / Double(max(1, runs.count)))
+            if n > 0 { stages[id] = .transcribing(StageProgress.fraction(completed: n, total: runs.count)) }
             // 分人模型的段尾可能略超出音频时长（浮点/帧估算），夹到采样数以内，避免数组越界
             let end = min(run.end, source?.totalFrames ?? samples?.count ?? 0)
             guard end > run.start else { continue }
@@ -153,7 +154,6 @@ extension BeanStore {
                 }
             }
         }
-        progress(1)
         applyManualAttribution(id, to: &segments)
         attributeSpeakers(id, embeddings: embeddings, diar: diar, segments: segments)
         return segments
@@ -163,6 +163,7 @@ extension BeanStore {
     /// 整篇只有 `start = 0` 一句时没有逐句时间戳：不逐句归人，只留下可回听的声学时间线。
     func alignTranscriptWithSpeakers(_ id: UInt32, segments: inout [Segment]) async {
         guard let i = recordings.firstIndex(where: { $0.id == id }), speakerPathApplies(recordings[i]), !segments.isEmpty else { return }
+        stages[id] = .diarizing(0)
         let duration = recordings[i].duration
         let url = wavURL(id)
         let source = duration > 15 * 60 ? try? WindowedAudioSource(url) : nil
@@ -184,9 +185,11 @@ extension BeanStore {
         }
         guard !diar.isEmpty else { return }
         let profile = samples.map { SpeechQuality.profile($0) } ?? SpeechQuality.profile(url: url)
+        stages[id] = .diarizing(0.90)
         let embeddings = await extractEmbeddings(samples: samples, source: source, diar: diar, profile: profile)
         await SpeakerEngine.shared.reset()
 
+        stages[id] = .diarizing(1)
         let whole = segments.count == 1 && segments[0].start == 0
         guard !whole else { return }
         let runs = Self.speakerRuns(diar).map { (span: SpeakerAlignment.Span(start: Double($0.start) / 16000, end: Double($0.end) / 16000), speaker: $0.speaker) }

@@ -264,7 +264,6 @@ extension BeanStore {
 
         // 1. 转写
         if (rec.transcript ?? "").isEmpty || retranscribing.contains(id) {
-            stages[id] = .transcribing(0)
             // 上一条录音的人物抽取/分析可能把 LocalLLM 留在内存里：进 QwenASR 或声纹分人前必须先停，
             // 否则两个 llama-server 并存，实测内存冲到 3.9 GB。
             await LocalLLM.shared.stop()
@@ -285,41 +284,37 @@ extension BeanStore {
                     hasQwenModel: QwenASR.locateModel() != nil,
                     retranscribing: retranscribing.contains(id)
                 )
+                let reportTranscription: @Sendable (Double) -> Void = { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        guard let self, case .transcribing(let previous)? = self.stages[id] else { return }
+                        self.stages[id] = .transcribing(ProgressGate.apply(fraction, after: previous))
+                    }
+                }
                 switch decision {
                 case .cloud:
                     guard let asr = settings.asrConfig else { return }
+                    stages[id] = .transcribing(nil)
                     // 云端转写：录音会发给用户自己填的那家服务商
-                    segments = try await CloudASR.transcribe(wavURL(id), config: asr, language: settings.language) { fraction in
-                        Task { @MainActor [weak self] in
-                            if case .transcribing = self?.stages[id] { self?.stages[id] = .transcribing(fraction) }
-                        }
-                    }
+                    segments = try await CloudASR.transcribe(wavURL(id), config: asr, language: settings.language,
+                                                             progress: reportTranscription)
                     engine = "云端 · \(asr.model)"
                 case .qwen:
                     #if os(macOS)
-                    // 路径 A：声纹链路就绪、且这条录音该自动认人时，先分人再按说话人边界切块转写
+                    // 路径 A：先分人再按说话人边界切块转写。
                     if rec.eligibleForAutoSpeaker, speakerPipelineReady {
-                        segments = try await transcribeWithSpeakers(id) { fraction in
-                            Task { @MainActor [weak self] in
-                                if case .transcribing = self?.stages[id] { self?.stages[id] = .transcribing(fraction) }
-                            }
-                        }
+                        segments = try await transcribeWithSpeakers(id)
                         engine = QwenASR.displayName + " · 声纹分人"
                         bySpeaker = true
                     } else {
-                        segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath) { fraction in
-                            Task { @MainActor [weak self] in
-                                if case .transcribing = self?.stages[id] { self?.stages[id] = .transcribing(fraction) }
-                            }
-                        }
+                        stages[id] = .transcribing(nil)
+                        segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath,
+                                                                       progress: reportTranscription)
                         engine = QwenASR.displayName
                     }
                     #else
-                    segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath) { fraction in
-                        Task { @MainActor [weak self] in
-                            if case .transcribing = self?.stages[id] { self?.stages[id] = .transcribing(fraction) }
-                        }
-                    }
+                    stages[id] = .transcribing(nil)
+                    segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath,
+                                                                   progress: reportTranscription)
                     engine = QwenASR.displayName
                     #endif
                 case .apple:
@@ -344,6 +339,7 @@ extension BeanStore {
                     addLog("转写中止：\(title)（\(detail)）")
                     return
                 }
+                stages[id] = .transcribing(1)
                 guard let i = index(id) else { return }
                 var fresh = segments.map { Segment(start: $0.start, text: applyVocabulary($0.text), speaker: $0.speaker, end: $0.end) }
                 #if os(macOS)
@@ -368,10 +364,8 @@ extension BeanStore {
         // 升级前转写好的存量录音没走过声纹：本地有 WAV、这次该认人、人物库里还没有它的发言记录，补一次分人对齐
         if alreadyTranscribed, !rec.segments.isEmpty, speakerPathApplies(rec),
            ((try? peopleDB?.listUtterances(recordingID: id)) ?? []).isEmpty {
-            stages[id] = .transcribing(0)
             await LocalLLM.shared.stop()
             await backfillSpeakers(id)
-            stages[id] = nil
         }
         #endif
 
@@ -504,6 +498,7 @@ extension BeanStore {
 
     private func polishSegmentsWithLLM(_ lines: [String], recordingID: UInt32) async throws -> [String] {
         let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
+        stages[recordingID] = .polishing(0)
         guard lightAnalysisUsesCloud else {
             var out: [String] = []
             var completedBatches = 0
