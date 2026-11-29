@@ -56,7 +56,7 @@ extension BeanStore {
     }
 
     func startMacRecording(_ source: MacSource? = nil) {
-        guard macRec == .off, !macStarting else { return }
+        guard startupUpgradeError == nil, macRec == .off, !macStarting else { return }
         let source = source ?? macSource
         macSource = source
         macStarting = true

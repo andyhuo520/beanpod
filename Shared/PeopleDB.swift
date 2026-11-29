@@ -12,6 +12,7 @@ nonisolated final class PeopleDB {
         case corrupt(String)
         case tooNew(Int)
         case sql(String)
+        case upgrade(String)
         case notFound(UUID)
 
         var errorDescription: String? {
@@ -19,6 +20,7 @@ nonisolated final class PeopleDB {
             case .openFailed(let m): String(localized: "人物库打不开：\(m)")
             case .corrupt(let m): String(localized: "人物库已损坏：\(m)")
             case .tooNew(let v): String(localized: "人物库版本（\(v)）比这个 App 新，请升级 App 后再打开")
+            case .upgrade(let reason): String(localized: "人物库升级已暂停：\(reason)")
             case .sql(let m): String(localized: "人物库出错：\(m)")
             case .notFound(let id): String(localized: "找不到人物 \(id)")
             }
@@ -38,12 +40,18 @@ nonisolated final class PeopleDB {
 
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-    init(folder: URL) throws {
+    init(folder: URL, migrationRoot: URL? = nil) throws {
         self.folder = folder
         self.dbURL = folder.appendingPathComponent("people.sqlite")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try open()
-        try migrate()
+        do {
+            try open()
+            try migrate(root: migrationRoot)
+            try exec("PRAGMA journal_mode=WAL;")
+        } catch {
+            if let db { sqlite3_close(db); self.db = nil }
+            throw error
+        }
     }
 
     deinit {
@@ -61,7 +69,6 @@ nonisolated final class PeopleDB {
             throw Error.openFailed(msg)
         }
         db = handle
-        try exec("PRAGMA journal_mode=WAL;")
         try exec("PRAGMA foreign_keys=ON;")
         // 损坏检测：不通过就报错，不清空不覆盖
         let check = quickCheck()
@@ -81,10 +88,9 @@ nonisolated final class PeopleDB {
         return out
     }
 
-    private func migrate() throws {
-        var version: Int32 = 0
-        if let v = scalarInt("PRAGMA user_version;") { version = Int32(v) }
-        if version > Int32(Self.schemaVersion) { throw Error.tooNew(Int(version)) }
+    private func migrate(root: URL?) throws {
+        guard let version = scalarInt("PRAGMA user_version;") else { throw Error.upgrade("无法读取人物库版本") }
+        if version > Self.schemaVersion { throw Error.tooNew(Int(version)) }
 
         if version < 1 {
             try transaction {
@@ -92,10 +98,23 @@ nonisolated final class PeopleDB {
                 try exec("PRAGMA user_version = \(Self.schemaVersion);")
             }
         } else if version == 1 {
-            // v1 → v2：同一事务内加列并升版本号，中途失败整体回滚，旧人物与 merge_log 一律不动。
-            try transaction {
-                try exec("ALTER TABLE persons ADD COLUMN avatar_key TEXT NOT NULL DEFAULT '';")
-                try exec("PRAGMA user_version = 2;")
+            do {
+                try transaction {
+                    // Another instance may have migrated while this connection was waiting.
+                    guard scalarInt("PRAGMA user_version;") == 1, let db else {
+                        throw Error.sql("升级期间人物库版本发生变化")
+                    }
+                    let before = try UpgradeSnapshot.fingerprints(db)
+                    let snapshot = try UpgradeSnapshot.create(database: dbURL, root: root, tables: before)
+                    try exec("ALTER TABLE persons ADD COLUMN avatar_key TEXT NOT NULL DEFAULT '';")
+                    try exec("PRAGMA user_version = 2;")
+                    guard try UpgradeSnapshot.fingerprints(db) == before else {
+                        throw Error.sql("人物、样本或历史记录的升级对账未通过")
+                    }
+                    try snapshot.checkFiles()
+                }
+            } catch {
+                throw Error.upgrade(error.localizedDescription)
             }
         }
     }

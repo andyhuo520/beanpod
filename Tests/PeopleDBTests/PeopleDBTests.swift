@@ -311,6 +311,57 @@ final class PeopleDBTests: XCTestCase {
         XCTAssertEqual(try db.pendingMergeLogs().count, 1)
     }
 
+    func testV1UpgradeSnapshotsManagedFilesAndCommittedWAL() throws {
+        let fixture = try makeV1Library()
+        let fm = FileManager.default
+        let people = tempDir.appendingPathComponent("People")
+        try fm.moveItem(at: fixture, to: people)
+        let recordings = tempDir.appendingPathComponent("Recordings")
+        try fm.createDirectory(at: recordings, withIntermediateDirectories: false)
+        let recording = Recording(id: 42, size: 4, date: nil, duration: 1)
+        let index = try JSONEncoder().encode([recording])
+        try index.write(to: recordings.appendingPathComponent("library.json"))
+        let audio = Data([1, 2, 3, 4])
+        try audio.write(to: recordings.appendingPathComponent("42.wav"))
+
+        var writer: OpaquePointer?
+        let file = people.appendingPathComponent("people.sqlite")
+        XCTAssertEqual(sqlite3_open(file.path, &writer), SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        XCTAssertEqual(sqlite3_exec(writer, "PRAGMA journal_mode=WAL; UPDATE persons SET note='WAL data';", nil, nil, nil), SQLITE_OK)
+        let appDatabase = try PeopleDB(folder: people, migrationRoot: tempDir)
+        XCTAssertEqual(try appDatabase.listPersons().first?.note, "WAL data")
+        let backups = tempDir.appendingPathComponent("UpgradeBackups")
+        let snapshot = try XCTUnwrap(fm.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first)
+        XCTAssertTrue(snapshot.lastPathComponent.hasPrefix("schema-1-"))
+        XCTAssertEqual(try Data(contentsOf: snapshot.appendingPathComponent("Recordings/library.json")), index)
+        XCTAssertEqual(try Data(contentsOf: snapshot.appendingPathComponent("Recordings/42.wav")), audio)
+        let manifest = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: snapshot.appendingPathComponent("SHA256.json")))
+        XCTAssertEqual(Set(manifest.keys), ["People/people.sqlite", "Recordings/library.json", "Recordings/42.wav"])
+        let restoreDir = tempDir.appendingPathComponent("RestoredPeople")
+        try fm.copyItem(at: snapshot.appendingPathComponent("People"), to: restoreDir)
+        let restored = try PeopleDB(folder: restoreDir)
+        XCTAssertEqual(try restored.listPersons().first?.note, "WAL data")
+        XCTAssertEqual(try restored.pendingMergeLogs().count, 1)
+    }
+
+    func testV1UpgradeFailureLeavesOriginalSchemaAndIndexUnmodified() throws {
+        let folder = try makeV1Library()
+        let index = tempDir.appendingPathComponent("Recordings/library.json")
+        try FileManager.default.createDirectory(at: index.deletingLastPathComponent(), withIntermediateDirectories: false)
+        let brokenIndex = Data("not-json".utf8)
+        try brokenIndex.write(to: index)
+        let dbFile = folder.appendingPathComponent("people.sqlite")
+        let old = try Data(contentsOf: dbFile)
+        XCTAssertThrowsError(try PeopleDB(folder: folder, migrationRoot: tempDir)) { error in
+            guard case PeopleDB.Error.upgrade = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+        XCTAssertEqual(try Data(contentsOf: dbFile), old)
+        XCTAssertEqual(try Data(contentsOf: index), brokenIndex)
+        let backups = tempDir.appendingPathComponent("UpgradeBackups")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: backups.path).isEmpty)
+    }
+
     func testMergePromotesSamplesAndUndoRestoresEverything() throws {
         let db = try openDB()
         let older = Date(timeIntervalSince1970: 1_000)

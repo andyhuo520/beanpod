@@ -7,8 +7,9 @@
 #
 # 用法：scripts/package-release.sh
 # 可选环境变量：
-#   BEANPOD_RELEASE_WORK  构建与暂存目录（默认 build/v2-r3-derived）
-#   BEANPOD_RELEASE_OUT   交付目录（默认 build/v2-release-candidate/<短SHA>-r3）
+#   BEANPOD_RELEASE_WORK  构建与暂存目录（默认 build/<短SHA>-<候选号>-derived）
+#   BEANPOD_RELEASE_OUT   交付目录（默认 build/v2-release-candidate/<短SHA>-<候选号>）
+#   BEANPOD_RELEASE_TAG   候选号（默认 r5）
 
 set -euo pipefail
 
@@ -17,8 +18,10 @@ cd "$ROOT"
 
 SHA="$(git rev-parse HEAD)"
 SHORT="${SHA:0:7}"
-WORK="${BEANPOD_RELEASE_WORK:-$ROOT/build/v2-r3-derived}"
-OUT="${BEANPOD_RELEASE_OUT:-$ROOT/build/v2-release-candidate/${SHORT}-r3}"
+TAG="${BEANPOD_RELEASE_TAG:-r5}"
+CANDIDATE="$SHORT-$TAG"
+WORK="${BEANPOD_RELEASE_WORK:-$ROOT/build/$CANDIDATE-derived}"
+OUT="${BEANPOD_RELEASE_OUT:-$ROOT/build/v2-release-candidate/$CANDIDATE}"
 DERIVED_MAC="$WORK/derived-mac"
 DERIVED_IOS="$WORK/derived-ios"
 STAGE="$WORK/staging"
@@ -43,42 +46,56 @@ KNOWN_PLACEHOLDER_FRAMEWORKS=(SherpaOnnxC onnxruntime)
 log() { printf '%s\n' "$*"; }
 die() { printf 'ABORT: %s\n' "$*" >&2; exit 1; }
 
-git diff --check >/dev/null || die "工作区有空白错误（git diff --check 未通过）"
+[[ "$TAG" =~ ^r[0-9]+$ ]] || die "候选号格式应为 r 加数字"
+ensure_clean_source() {
+  git diff --quiet HEAD -- || die "已跟踪文件与提交不一致，请先提交源码"
+  [[ -z "$(git ls-files --others --exclude-standard -- App Mobile Shared Sources Tests tools scripts project.yml Package.swift)" ]] \
+    || die "构建输入目录含未提交文件"
+}
+ensure_clean_source
+[[ ! -L "$ROOT/build" && ! -L "$ROOT/build/v2-release-candidate" ]] || die "候选根目录不能是符号链接"
+mkdir -p "$ROOT/build/v2-release-candidate"
+for target in "$WORK" "$OUT"; do
+  [[ "$target" == "$ROOT/build/"* && "$target/" != *"/../"* && ! -e "$target" && ! -L "$target" ]] \
+    || die "仅支持在 build 下创建新的候选目录：$target"
+  parent="$(dirname "$target")"
+  physical_parent="$(cd "$parent" && pwd -P)" || die "候选父目录不存在：$parent"
+  [[ "$physical_parent" == "$ROOT/build" || "$physical_parent" == "$ROOT/build/"* ]] \
+    || die "候选目录父路径越界：$parent"
+done
+mkdir "$WORK" "$OUT"
+mkdir "$EVIDENCE"
 
-REUSE="${BEANPOD_RELEASE_REUSE:-0}"
-if [[ "$REUSE" == "1" && -d "$MAC_APP_BUILD" && -d "$IOS_APP_BUILD" ]]; then
-  # 仅供本地重复演练签名/打包阶段；正式候选必须走完整重建（默认 REUSE=0）。
-  rm -rf "$OUT"; mkdir -p "$OUT" "$EVIDENCE"
-  log "注意：BEANPOD_RELEASE_REUSE=1，复用现有构建产物，不是完整重建"
-else
-  [[ -d "$MOUNT" ]] && hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
-  rm -rf "$WORK" "$OUT"
-  mkdir -p "$WORK" "$OUT" "$EVIDENCE"
-fi
-
-log "== 构建 $SHORT ($SHA) =="
+log "== 构建 $CANDIDATE ($SHA) =="
 xcodegen generate >"$EVIDENCE/xcodegen.log" 2>&1
 
-if [[ "$REUSE" != "1" ]]; then
-  xcodebuild -project BeanPod.xcodeproj -scheme BeanPod -configuration Release \
-    -destination generic/platform=macOS -derivedDataPath "$DERIVED_MAC" \
-    CODE_SIGNING_ALLOWED=NO "ARCHS=arm64 x86_64" ONLY_ACTIVE_ARCH=NO build \
-    2>&1 | tee "$EVIDENCE/macos-release-build.log" | tail -3
+xcodebuild -project BeanPod.xcodeproj -scheme BeanPod -configuration Release \
+  -destination generic/platform=macOS -derivedDataPath "$DERIVED_MAC" \
+  CODE_SIGNING_ALLOWED=NO "BEANPOD_SOURCE_REVISION=$SHA" "ARCHS=arm64 x86_64" ONLY_ACTIVE_ARCH=NO build \
+  2>&1 | tee "$EVIDENCE/macos-release-build.log" | tail -3
 
-  xcodebuild -project BeanPod.xcodeproj -scheme BeanPodMobile -configuration Release \
-    -destination generic/platform=iOS\ Simulator -derivedDataPath "$DERIVED_IOS" \
-    CODE_SIGNING_ALLOWED=NO build \
-    2>&1 | tee "$EVIDENCE/ios-release-build.log" | tail -3
-else
-  echo "复用现有构建产物，未执行 xcodebuild" >"$EVIDENCE/macos-release-build.log"
-  cp "$EVIDENCE/macos-release-build.log" "$EVIDENCE/ios-release-build.log"
-fi
+xcodebuild -project BeanPod.xcodeproj -scheme BeanPodMobile -configuration Release \
+  -destination generic/platform=iOS\ Simulator -derivedDataPath "$DERIVED_IOS" \
+  CODE_SIGNING_ALLOWED=NO "BEANPOD_SOURCE_REVISION=$SHA" build \
+  2>&1 | tee "$EVIDENCE/ios-release-build.log" | tail -3
 
+ensure_clean_source
+[[ "$(git rev-parse HEAD)" == "$SHA" ]] || die "构建期间提交发生变化"
 [[ -d "$MAC_APP_BUILD" ]] || die "macOS Release 产物不存在：$MAC_APP_BUILD"
 [[ -d "$IOS_APP_BUILD" ]] || die "iOS Simulator Release 产物不存在：$IOS_APP_BUILD"
 
+MAC_PLIST="$MAC_APP_BUILD/Contents/Info.plist"
+IOS_PLIST="$IOS_APP_BUILD/Info.plist"
+for plist in "$MAC_PLIST" "$IOS_PLIST"; do
+  [[ "$(plutil -extract BeanPodSourceRevision raw "$plist")" == "$SHA" ]] \
+    || die "候选包未记录当前源码 SHA：$plist"
+done
+BUILD="$(plutil -extract CFBundleVersion raw "$MAC_PLIST")"
+[[ "$(plutil -extract CFBundleVersion raw "$IOS_PLIST")" == "$BUILD" ]] || die "两端构建号不同"
 {
-  echo "build mode: $([[ "$REUSE" == "1" ]] && echo 'reused existing build products' || echo 'fresh derived data, full rebuild')"
+  echo "build mode: fresh derived data, full rebuild"
+  echo "candidate: $CANDIDATE"
+  echo "bundle build: $BUILD"
   echo "SHA: $SHA"
   echo "branch: $(git rev-parse --abbrev-ref HEAD)"
   echo "xcodebuild: $(xcodebuild -version | tr '\n' ' ')"
@@ -216,11 +233,11 @@ spctl --assess --type execute --verbose=2 "$APP" 2>&1 | tee "$EVIDENCE/gatekeepe
 
 # ---- 5. DMG ----
 VERSION="$(defaults read "$APP/Contents/Info.plist" CFBundleShortVersionString)"
-DMG="$OUT/BeanPod-$VERSION-$SHORT-r3.dmg"
-hdiutil create -volname "豆仓 $VERSION ($SHORT-r3)" -srcfolder "$STAGE" -ov -format UDZO "$DMG" \
+DMG="$OUT/BeanPod-$VERSION-$CANDIDATE.dmg"
+hdiutil create -volname "豆仓 $VERSION ($CANDIDATE)" -srcfolder "$STAGE" -ov -format UDZO "$DMG" \
   2>&1 | tee "$EVIDENCE/dmg-create.log"
 
-rm -rf "$MOUNT"; mkdir -p "$MOUNT"
+mkdir "$MOUNT"
 hdiutil attach -readonly -noverify -mountpoint "$MOUNT" "$DMG" >"$EVIDENCE/dmg-attach.log" 2>&1
 MOUNTED=1
 MOUNTED_APP="$MOUNT/BeanPod.app"
@@ -242,7 +259,7 @@ hdiutil detach "$MOUNT" >/dev/null 2>&1 || hdiutil detach "$MOUNT" -force >/dev/
 MOUNTED=0
 
 # ---- 6. iOS Simulator 压缩包 ----
-ZIP="$OUT/BeanPod-iOS-Simulator-$SHORT-r3.zip"
+ZIP="$OUT/BeanPod-iOS-Simulator-$CANDIDATE.zip"
 ditto -c -k --sequesterRsrc --keepParent "$IOS_APP_BUILD" "$ZIP"
 unzip -tq "$ZIP" >"$EVIDENCE/ios-zip-test.txt" 2>&1
 

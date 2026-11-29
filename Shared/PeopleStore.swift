@@ -7,7 +7,7 @@ extension BeanStore {
     /// 打开人物库并把人物读进内存。打开失败降级为 nil（记录错误、不阻断原有转写/播放）。
     func loadPeople() {
         do {
-            let db = try PeopleDB(folder: dataRoot.appendingPathComponent("People", isDirectory: true))
+            let db = try PeopleDB(folder: dataRoot.appendingPathComponent("People", isDirectory: true), migrationRoot: dataRoot)
             peopleDB = db
             people = (try? db.listPersons()) ?? []
             peopleError = nil
@@ -15,6 +15,7 @@ extension BeanStore {
             peopleDB = nil
             people = []
             peopleError = error.localizedDescription
+            if case PeopleDB.Error.upgrade = error { startupUpgradeError = error.localizedDescription }
             addLog("人物库不可用：\(error.localizedDescription)")
         }
     }

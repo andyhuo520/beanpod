@@ -488,18 +488,32 @@ extension BeanStore {
                 saveLibrary()
                 return
             }
-            if let cleaned = try? await polishSegmentsWithLLM(raw.map(\.text), recordingID: id),
-               let k = index(id), recordings[k].segments.count == cleaned.count {
-                for n in cleaned.indices where !cleaned[n].isEmpty { recordings[k].segments[n].clean = applyVocabulary(cleaned[n]) }
+            let lines = raw.map(\.text)
+            do {
+                let cleaned = try await polishSegmentsWithLLM(lines, recordingID: id)
+                guard let k = index(id), recordings[k].segments.map(\.text) == lines else { return }
+                for n in cleaned.indices where !cleaned[n].isEmpty && recordings[k].segments[n].clean == nil {
+                    recordings[k].segments[n].clean = applyVocabulary(cleaned[n])
+                }
                 saveLibrary()
+            } catch is CancellationError {
+                return
+            } catch {
+                showPolishFailure(id, error)
             }
         }
     }
 
+    private func showPolishFailure(_ id: UInt32, _ error: Error) {
+        problem = Problem(title: String(localized: "没能润色文字稿"),
+                          detail: error.localizedDescription, action: .polish(id))
+    }
+
     private func polishSegmentsWithLLM(_ lines: [String], recordingID: UInt32) async throws -> [String] {
-        let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
+        let cloud = lightAnalysisUsesCloud
+        let batches = Analyzer.polishBatches(lines, size: cloud ? 30 : 12)
         stages[recordingID] = .polishing(0)
-        guard lightAnalysisUsesCloud else {
+        guard cloud else {
             var out: [String] = []
             var completedBatches = 0
             for batch in batches {
@@ -516,7 +530,7 @@ extension BeanStore {
         // 云端 API：最多 3 批并发，按索引回填保证句子顺序与批次严格对应。
         var results = [[String]](repeating: [], count: batches.count)
         try await withThrowingTaskGroup(of: (Int, [String], LLMTokenUsage, LLMConfig).self) { group in
-            func submit(_ index: Int, _ batch: [String]) {
+            func submit(_ index: Int, _ batch: [Analyzer.PolishLine]) {
                 group.addTask { [weak self] in
                     guard let self else { throw AnalyzerError.notConfigured }
                     let outcome: ([String], LLMTokenUsage, LLMConfig) = try await self.withLLM(tier: .light) { config in
@@ -566,14 +580,14 @@ extension BeanStore {
             do {
                 await QwenASR.shared.stop()
                 let cleaned = try await polishSegmentsWithLLM(lines, recordingID: id)
-                guard let k = index(id), recordings[k].segments.count == cleaned.count else { return }
+                guard let k = index(id), recordings[k].segments.map(\.text) == lines else { return }
                 for n in cleaned.indices where !cleaned[n].isEmpty {
                     recordings[k].segments[n].clean = applyVocabulary(cleaned[n])
                 }
                 saveLibrary()
                 toast("wand.and.stars", String(localized: "文字稿润色好了"))
             } catch {
-                problem = Problem(title: String(localized: "没能润色文字稿"), detail: error.localizedDescription)
+                showPolishFailure(id, error)
             }
             if worker == nil { await LocalLLM.shared.stop() }
         }

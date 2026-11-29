@@ -15,17 +15,21 @@ struct BeanPodApp: App {
 
     var body: some SwiftUI.Scene {
         Window("豆仓", id: "main") {
-            RootView()
-                .environment(store).environment(nav).environment(dictation).environment(connector).environment(maker).environment(renoise).environment(clipboard)
-                .task { dictation.attach(store) }
-                .task { await maker.watch(store) }   // 接着跟上次交给 Claude 还没做完的视频
-                .task { notch.attach(store) }        // 刘海快捷面板
-                .task { FeishuSync.shared.attach(store) }   // 手机同步进飞书妙记的录音，拉回来
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .background { store.flushLibrarySync() }
-                }
-                .frame(minWidth: 980, minHeight: 600)
-                .containerBackground(.clear, for: .window)
+            if let error = store.startupUpgradeError {
+                ContentUnavailableView("升级已暂停", systemImage: "externaldrive.badge.exclamationmark", description: Text(error))
+            } else {
+                RootView()
+                    .environment(store).environment(nav).environment(dictation).environment(connector).environment(maker).environment(renoise).environment(clipboard)
+                    .task { dictation.attach(store) }
+                    .task { await maker.watch(store) }   // 接着跟上次交给 Claude 还没做完的视频
+                    .task { notch.attach(store) }        // 刘海快捷面板
+                    .task { FeishuSync.shared.attach(store) }   // 手机同步进飞书妙记的录音，拉回来
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .background { store.flushLibrarySync() }
+                    }
+                    .frame(minWidth: 980, minHeight: 600)
+                    .containerBackground(.clear, for: .window)
+            }
         }
         .defaultSize(width: 1180, height: 760)
         .commands {

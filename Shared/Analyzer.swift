@@ -367,9 +367,20 @@ nonisolated enum Analyzer {
 
     // MARK: 润色
 
-    /// 把一句句口语理顺：去语气词和重复、补标点，意思和信息不动。句数和顺序保持不变，这样每句还能对上时间。
+    struct PolishLine: Codable, Sendable, Equatable {
+        let id: Int
+        let text: String
+    }
+
+    static func polishBatches(_ lines: [String], size: Int) -> [[PolishLine]] {
+        let identified = lines.enumerated().map { PolishLine(id: $0.offset + 1, text: $0.element) }
+        return stride(from: 0, to: identified.count, by: size).map {
+            Array(identified[$0..<min($0 + size, identified.count)])
+        }
+    }
+
     static func polish(_ lines: [String], config: LLMConfig) async throws -> [String] {
-        let batches = stride(from: 0, to: lines.count, by: 30).map { Array(lines[$0..<min($0 + 30, lines.count)]) }
+        let batches = polishBatches(lines, size: config.builtIn ? 12 : 30)
         guard !config.builtIn else {
             var out: [String] = []
             for batch in batches { out += try await polishBatch(batch, config: config).lines }
@@ -390,25 +401,62 @@ nonisolated enum Analyzer {
         return results.flatMap { $0 }
     }
 
-    static func polishBatch(_ batch: [String], config: LLMConfig) async throws -> (lines: [String], usage: LLMTokenUsage) {
-        let numbered = batch.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
-        let res = try await chatDetailed(config,
-            system: """
-                下面是一段录音的逐句文字稿，每行一句，前面有编号。请逐句整理成通顺的书面文字：
-                - 去掉语气词和口头禅：呃、嗯、啊、哎、然后呢、就是、就是说、这个、那个、对应的、的话、怎么说呢、对吧。它们只是说话时的垫词时一律删掉；「这个」「那个」确实在指代东西时保留\n                - 去掉结巴和重复（「我我我」「去去去」「减减少」），一句话里说了两遍的意思只留一遍\n                - 说到一半改口的，只留改口之后的说法
-                - 补好标点，改掉明显的同音错字
-                - 不要增加原话里没有的内容，不要删掉任何信息，不要合并或拆分句子
-                - 一句话被上下两行截断时，各行保持各自的内容，不要挪到别的行
-                只输出一个 JSON 对象：{"lines": ["第 1 句整理后", "第 2 句整理后", …]}，数组长度必须和输入的行数相同。
-                """,
-            user: numbered, json: true)
-        let reply = res.content
-        guard let a = reply.firstIndex(of: "{"), let b = reply.lastIndex(of: "}"),
-              let obj = try? JSONSerialization.jsonObject(with: Data(reply[a...b].utf8)) as? [String: Any],
-              let cleaned = obj["lines"] as? [String], cleaned.count == batch.count else {
-            throw AnalyzerError.badReply(String(localized: "润色结果的句数对不上"))
+    private struct PolishReply: Decodable { let lines: [PolishLine] }
+
+    static func decodePolishReply(_ reply: String, batch: [PolishLine]) throws -> [String] {
+        let error = AnalyzerError.badReply(String(localized: "润色结果的句子编号缺失、重复或不匹配"))
+        guard let start = reply.firstIndex(of: "{"), let end = reply.lastIndex(of: "}"), start <= end,
+              let decoded = try? JSONDecoder().decode(PolishReply.self, from: Data(reply[start...end].utf8)),
+              decoded.lines.count == batch.count else { throw error }
+        var byID: [Int: String] = [:]
+        for line in decoded.lines {
+            guard byID.updateValue(line.text.trimmingCharacters(in: .whitespacesAndNewlines), forKey: line.id) == nil else {
+                throw error
+            }
         }
-        return (cleaned.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }, res.usage)
+        return try batch.map { line in
+            guard let text = byID[line.id], !text.isEmpty || line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw error }
+            return text
+        }
+    }
+
+    /// Only malformed response structure triggers a single split. Both halves must validate,
+    /// and their original IDs stay stable across the recovery requests.
+    static func polishBatch(_ batch: [PolishLine], request: ([PolishLine]) async throws -> LLMChatResult) async throws -> (lines: [String], usage: LLMTokenUsage) {
+        var usage = LLMTokenUsage(promptTokens: 0, completionTokens: 0, estimated: false)
+        func requestLines(_ lines: [PolishLine]) async throws -> [String] {
+            try Task.checkCancellation()
+            let reply = try await request(lines)
+            usage.promptTokens += reply.usage.promptTokens
+            usage.completionTokens += reply.usage.completionTokens
+            usage.totalTokens += reply.usage.totalTokens
+            usage.estimated = usage.estimated || reply.usage.estimated
+            return try decodePolishReply(reply.content, batch: lines)
+        }
+        let lines: [String]
+        do {
+            lines = try await requestLines(batch)
+        } catch AnalyzerError.badReply where batch.count > 1 {
+            let middle = batch.count / 2
+            let left = try await requestLines(Array(batch[..<middle]))
+            let right = try await requestLines(Array(batch[middle...]))
+            lines = left + right
+        }
+        return (lines, usage)
+    }
+
+    static func polishBatch(_ batch: [PolishLine], config: LLMConfig) async throws -> (lines: [String], usage: LLMTokenUsage) {
+        try await polishBatch(batch) { lines in
+            let payload = String(decoding: try JSONEncoder().encode(lines), as: UTF8.self)
+            return try await chatDetailed(config,
+                system: """
+                    把文字稿逐句理顺：去口头禅、结巴和句内重复，补标点，改明显同音错字。
+                    保留原语言、意思和全部信息。每条独立处理，输入重复的句子也都要输出。
+                    输入有\(lines.count)条，每条含 id 和 text。只输出 JSON 对象 {"lines":[{"id":1,"text":"润色后的句子"}]}。
+                    示例 id 只是格式。每条用对应的原 id，所有 id 各返回一次，不得合并、拆分、重编号或漏掉。
+                    """,
+                user: payload, json: true)
+        }
     }
 
     // MARK: 改写

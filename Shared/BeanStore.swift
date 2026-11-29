@@ -123,6 +123,7 @@ final class BeanStore {
     @ObservationIgnored var peopleDB: PeopleDB?
     var people: [Person] = [] { didSet { refreshPeopleVisibilityCache() } }
     var peopleError: String?
+    var startupUpgradeError: String?
     /// 侧栏计数与人物页待认识列表只读这两个内存缓存，渲染期不再逐卡查 SQLite。
     var visiblePendingIDs: Set<UUID> = []
     var pendingPeopleCountCache = 0
@@ -218,13 +219,13 @@ final class BeanStore {
         var detail = ""
         var action: Action?
         enum Action: Equatable {
-            case settings, device, download(UInt32), process(UInt32), screenPermission, micPermission
+            case settings, device, download(UInt32), process(UInt32), polish(UInt32), screenPermission, micPermission
             var label: String {
                 switch self {
                 case .settings: String(localized: "打开设置")
                 case .device: String(localized: "去设备页")
                 case .download: String(localized: "重新下载")
-                case .process: String(localized: "再试一次")
+                case .process, .polish: String(localized: "再试一次")
                 case .screenPermission, .micPermission: String(localized: "打开系统设置")
                 }
             }
@@ -246,6 +247,7 @@ final class BeanStore {
         switch action {
         case .download(let id): download(id)
         case .process(let id): process(id)
+        case .polish(let id): polishRecording(id)
         #if os(macOS)
         case .screenPermission:
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
@@ -368,6 +370,7 @@ final class BeanStore {
         loadTrash()
         loadProjects()
         loadPeople()
+        guard startupUpgradeError == nil else { return }
         // 人物卡上次关闭前可能改过名/合并过：启动时把录音里的说话人标签和人物名单对齐一次
         syncPeopleToLibrary()
         loadUsageLedger()
@@ -553,6 +556,7 @@ final class BeanStore {
     }
 
     func startRecording() {
+        guard startupUpgradeError == nil else { return }
         if justRecorded != nil { keepJustRecorded() }   // 上一条还没说留不留就又开始录了：当作留着
         // 录音豆没连上：直接用这台 Mac 的麦克风录
         if link != .ready || preferMac, recState == .idle { startMacRecording(); return }
@@ -1256,6 +1260,7 @@ final class BeanStore {
     /// 把 `Recording.segments` 拆到 `<dataRoot>/Transcripts/<id>.json` 按需加载；本次配合字幕句级合并
     /// 已先把单条体量压缩 80%+，保持单文件零风险。
     func saveLibrary() {
+        guard startupUpgradeError == nil else { return }
         let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
         // 旧 work 取消后不会再执行，串行队列保证同一时刻只有一次写盘，无需跨线程读 generation。
         saveWork?.cancel()
@@ -1266,6 +1271,7 @@ final class BeanStore {
 
     /// App 退出前强制同步落盘，保证最后 300 ms 内的修改不丢。
     func flushLibrarySync() {
+        guard startupUpgradeError == nil else { return }
         saveWork?.cancel()
         saveWork = nil
         let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)

@@ -20,7 +20,8 @@ settings:
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
     SWIFT_EMIT_LOC_STRINGS: YES
     MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
+    BEANPOD_SOURCE_REVISION: "development"
 targets:
   BeanPod:
     type: application
@@ -47,6 +48,7 @@ targets:
         CFBundleDisplayName: 豆仓
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        BeanPodSourceRevision: $(BEANPOD_SOURCE_REVISION)
         CFBundleIconName: AppIcon
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans, en]
@@ -109,6 +111,7 @@ targets:
     sources:
       - Shared/People.swift
       - Shared/PeopleDB.swift
+      - Shared/UpgradeSnapshot.swift
       - Shared/SpeakerMatching.swift
       - Shared/SpeakerRules.swift
       - Shared/SpeechQuality.swift
@@ -138,6 +141,9 @@ targets:
       path: Mobile/Info.plist
       properties:
         CFBundleDisplayName: 豆仓
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        BeanPodSourceRevision: $(BEANPOD_SOURCE_REVISION)
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans, en]
         CFBundleAllowMixedLocalizations: true
