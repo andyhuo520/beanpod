@@ -458,7 +458,7 @@ struct Sidebar: View {
 
     /// 侧栏底部全局进度胶囊：任意页面都能看到下载/导入/处理进度，点击跳到录音页。
     @ViewBuilder private var globalProgressCapsule: some View {
-        let stage = store.stages.values.first
+        let stage = store.foregroundStage
         let link = store.linkJobs.first(where: { $0.working || ($0.progress ?? 0) > 0 })
         let imported = store.importJobs.first
         let label: String? = if let stage {
@@ -471,14 +471,8 @@ struct Sidebar: View {
             case .extractingPeople: "人物整理"
             }
         } else if let link { link.phase } else if let imported { imported.phase } else { nil }
-        let fraction: Double? = if let stage {
-            switch stage {
-            case .queued: nil
-            case .diarizing(let f), .polishing(let f): f
-            case .transcribing(let f), .analyzing(let f): f
-            case .extractingPeople: nil
-            }
-        } else if let link { link.progress } else if let imported { imported.progress } else { nil }
+        let fraction: Double? = if let stage { stage.progressValue }
+            else if let link { link.progress } else { imported?.progress }
         if let label {
             Button { nav.route = .all } label: {
                 HStack(spacing: 8) {

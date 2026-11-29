@@ -83,6 +83,12 @@ extension BeanStore {
         return needs ? max(5, r.duration / asrSpeed) : 0
     }
 
+    /// 全局进度优先显示正在处理的一条。多条活跃时按录音 ID 稳定选取。
+    var foregroundStage: Stage? {
+        stages.lazy.filter { $0.value != .queued }.min { $0.key < $1.key }?.value
+            ?? (stages.isEmpty ? nil : .queued)
+    }
+
     /// 现在这一批的进度：正在做的在前，排队的按顺序在后。
     func processingPlan(now: Date = .now) -> (items: [ETA], total: TimeInterval) {
         var items: [ETA] = []
