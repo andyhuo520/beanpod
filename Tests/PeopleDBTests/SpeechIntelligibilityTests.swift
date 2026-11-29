@@ -46,4 +46,16 @@ final class SpeechIntelligibilityTests: XCTestCase {
         XCTAssertEqual(filled.count, 2)
         XCTAssertEqual(filled.map(\.startMs), [30_000, 0])
     }
+
+    func testEligibleDurationDoesNotBorrowUnintelligibleOrOverlappingTime() {
+        let clips: [StrangerClips.Candidate] = [
+            .init(start: 19, end: 34, vector: [1], effectiveChars: 15, quality: 1),
+            .init(start: 5, end: 18, vector: [1], effectiveChars: 17, quality: 1),
+            .init(start: 8, end: 17, vector: [1], effectiveChars: 8, quality: 1),
+            .init(start: 45, end: 105, vector: [1], effectiveChars: 0, quality: 1),
+        ]
+        XCTAssertEqual(StrangerClips.eligibleSeconds(clips), 28)
+        let additional = StrangerClips.Candidate(start: 33, end: 36, vector: [1], effectiveChars: 8, quality: 1)
+        XCTAssertEqual(StrangerClips.eligibleSeconds(clips + [additional]), 30)
+    }
 }

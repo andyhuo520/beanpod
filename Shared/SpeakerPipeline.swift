@@ -320,8 +320,6 @@ extension BeanStore {
                           stats: SpeechIntelligibility.Stats?, segments: [Segment]) -> StrangerCandidate? {
         // 有转写回筛结果时严格按可懂度门槛；0 字噪声段直接不建卡。
         if let stats, !stats.qualifies { return nil }
-        let sec = stats?.effectiveSeconds ?? embs.map(\.duration).reduce(0, +)
-        guard sec > 0 else { return nil }
         // 只从通过声学门控的 emb 出发，按区间交集关联转写句，带入真实质量分与精确向量。
         let candidates = embs.map { emb -> StrangerClips.Candidate in
             let chars = segments.filter { seg in
@@ -330,7 +328,10 @@ extension BeanStore {
             return StrangerClips.Candidate(start: emb.start, end: emb.end, vector: emb.vector,
                                            effectiveChars: chars, quality: emb.qualityScore)
         }
-        return StrangerCandidate(localSpeaker: spk, seconds: sec,
+        let eligibleSeconds = StrangerClips.eligibleSeconds(candidates)
+        let seconds = min(eligibleSeconds, stats?.effectiveSeconds ?? eligibleSeconds)
+        guard seconds >= SpeakerMatcher.minStrangerSeconds else { return nil }
+        return StrangerCandidate(localSpeaker: spk, seconds: seconds,
                                  clips: StrangerClips.representative(candidates), channel: channel)
     }
 

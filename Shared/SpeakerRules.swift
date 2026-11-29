@@ -33,21 +33,34 @@ nonisolated enum StrangerClips {
         var effectiveChars: Int
         var quality: Double
         var charRate: Double { Double(effectiveChars) / max(1, end - start) }
+        var isIntelligible: Bool { effectiveChars >= 4 }
+    }
+
+    /// Candidates have already passed the acoustic gate. Count only intelligible
+    /// time and only once where two windows cover the same audio.
+    static func eligibleSeconds(_ items: [Candidate]) -> TimeInterval {
+        let candidates = items.filter(\.isIntelligible).sorted { $0.start < $1.start }
+        var coveredUntil: TimeInterval = 0
+        var duration: TimeInterval = 0
+        for clip in candidates {
+            duration += max(0, clip.end - max(clip.start, coveredUntil))
+            coveredUntil = max(coveredUntil, clip.end)
+        }
+        return duration
     }
 
     /// 精选：先挑「≥4 字 + 字速≥1.5 + 4–12 秒 + 高质量」的前 3 段；不足则从其余 ≥4 字段按质量补齐。
     /// 0 字噪声段永不入选。
     static func representative(_ items: [Candidate], limit: Int = maxCount) -> [StrangerCandidate.Clip] {
-        func eligible(_ c: Candidate) -> Bool { c.effectiveChars >= 4 }
         func ideal(_ c: Candidate) -> Bool {
-            eligible(c) && c.charRate >= 1.5 && c.end - c.start >= 4 && c.end - c.start <= 12
+            c.isIntelligible && c.charRate >= 1.5 && c.end - c.start >= 4 && c.end - c.start <= 12
         }
         func byQuality(_ a: Candidate, _ b: Candidate) -> Bool {
             if a.quality != b.quality { return a.quality > b.quality }
             return (a.end - a.start) > (b.end - b.start)
         }
         let first = items.filter(ideal).sorted(by: byQuality)
-        let fill = items.filter { eligible($0) && !ideal($0) }.sorted(by: byQuality)
+        let fill = items.filter { $0.isIntelligible && !ideal($0) }.sorted(by: byQuality)
         return Array((first + fill).prefix(max(limit, 0)))
             .map { StrangerCandidate.Clip(startMs: Int($0.start * 1000), endMs: Int($0.end * 1000), vector: $0.vector) }
     }

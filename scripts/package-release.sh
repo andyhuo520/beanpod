@@ -9,7 +9,7 @@
 # 可选环境变量：
 #   BEANPOD_RELEASE_WORK  构建与暂存目录（默认 build/<短SHA>-<候选号>-derived）
 #   BEANPOD_RELEASE_OUT   交付目录（默认 build/v2-release-candidate/<短SHA>-<候选号>）
-#   BEANPOD_RELEASE_TAG   候选号（默认 r5）
+#   BEANPOD_RELEASE_TAG   候选号（默认 r6）
 
 set -euo pipefail
 
@@ -18,7 +18,7 @@ cd "$ROOT"
 
 SHA="$(git rev-parse HEAD)"
 SHORT="${SHA:0:7}"
-TAG="${BEANPOD_RELEASE_TAG:-r5}"
+TAG="${BEANPOD_RELEASE_TAG:-r6}"
 CANDIDATE="$SHORT-$TAG"
 WORK="${BEANPOD_RELEASE_WORK:-$ROOT/build/$CANDIDATE-derived}"
 OUT="${BEANPOD_RELEASE_OUT:-$ROOT/build/v2-release-candidate/$CANDIDATE}"
