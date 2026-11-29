@@ -137,6 +137,28 @@ final class DigitalNotesTests: XCTestCase {
         XCTAssertEqual(learned.count, 1)
     }
 
+    func testFirstNumericProgressClearsWaitWithoutTouchingStageStart() {
+        let baseline: Double = 60
+        let now = Date(timeIntervalSince1970: 5_000)
+        let stageStart = now.addingTimeInterval(-10)
+        // 基线 60 秒、.analyzing(nil) 已等待 130 秒 -> 超时提示为真。
+        let waitStart = now.addingTimeInterval(-130)
+        XCTAssertTrue(WaitGate.tooLong(progressAge: now.timeIntervalSince(waitStart), baseline: baseline))
+        guard StageTiming.shouldRefreshWaitClock(oldKind: 3, oldProgress: nil, newKind: 3, newProgress: 0.50) else {
+            XCTFail("nil → 有数值必须刷新等待时钟")
+            return
+        }
+        let refreshed = now
+        XCTAssertFalse(WaitGate.tooLong(progressAge: 0, baseline: baseline))
+        XCTAssertEqual(now.timeIntervalSince(stageStart), 10, accuracy: 0.001)  // stageSince 未变
+        XCTAssertEqual(baseline, 60)                                            // 历史基线未变
+        // 重复 0.50 不刷新；推进到 0.85 才刷新；有数值 → nil 不刷新。
+        XCTAssertFalse(StageTiming.shouldRefreshWaitClock(oldKind: 3, oldProgress: 0.50, newKind: 3, newProgress: 0.50))
+        XCTAssertTrue(StageTiming.shouldRefreshWaitClock(oldKind: 3, oldProgress: 0.50, newKind: 3, newProgress: 0.85))
+        XCTAssertFalse(StageTiming.shouldRefreshWaitClock(oldKind: 3, oldProgress: 0.85, newKind: 3, newProgress: nil))
+        XCTAssertEqual(refreshed, now)
+    }
+
     func testWaitGateThresholdAndProgressReset() {
         XCTAssertFalse(WaitGate.tooLong(progressAge: 89, baseline: 40))   // 上限 90 秒
         XCTAssertTrue(WaitGate.tooLong(progressAge: 91, baseline: 40))

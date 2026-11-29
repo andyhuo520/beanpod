@@ -137,7 +137,9 @@ nonisolated enum StageTiming {
     /// 等待时钟：新阶段必须初始化；同阶段只有百分比真正前进才刷新，重复/倒退不刷新。
     static func shouldRefreshWaitClock(oldKind: Int?, oldProgress: Double?, newKind: Int, newProgress: Double?) -> Bool {
         if isNewStage(oldKind: oldKind, newKind: newKind) { return true }
-        guard let oldProgress, let newProgress else { return false }
+        // 有数值 → nil 不刷新；nil → 有数值（首个百分比）必须刷新等待时钟。
+        guard let newProgress else { return false }
+        guard let oldProgress else { return true }
         return newProgress > oldProgress
     }
 }
