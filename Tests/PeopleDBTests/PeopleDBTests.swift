@@ -338,6 +338,13 @@ final class PeopleDBTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: snapshot.appendingPathComponent("Recordings/42.wav")), audio)
         let manifest = try JSONDecoder().decode([String: String].self, from: Data(contentsOf: snapshot.appendingPathComponent("SHA256.json")))
         XCTAssertEqual(Set(manifest.keys), ["People/people.sqlite", "Recordings/library.json", "Recordings/42.wav"])
+        let dbCopy = snapshot.appendingPathComponent("People/people.sqlite")
+        var readOnly: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbCopy.path, &readOnly, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(readOnly, "PRAGMA quick_check;", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(readOnly)
+        XCTAssertFalse(fm.fileExists(atPath: dbCopy.path + "-wal"))
+        XCTAssertFalse(fm.fileExists(atPath: dbCopy.path + "-shm"))
         let restoreDir = tempDir.appendingPathComponent("RestoredPeople")
         try fm.copyItem(at: snapshot.appendingPathComponent("People"), to: restoreDir)
         let restored = try PeopleDB(folder: restoreDir)

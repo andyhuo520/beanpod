@@ -136,6 +136,7 @@ nonisolated struct UpgradeSnapshot {
         let step = sqlite3_backup_step(backup, -1)
         let finish = sqlite3_backup_finish(backup)
         guard step == SQLITE_DONE, finish == SQLITE_OK,
+              try strings(output, "PRAGMA journal_mode=DELETE") == ["delete"],
               try strings(output, "PRAGMA user_version") == ["1"],
               try strings(output, "PRAGMA integrity_check") == ["ok"],
               try fingerprints(output) == expected else { throw PeopleDB.Error.sql("SQLite 快照核验失败") }
