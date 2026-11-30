@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import BeanKit
 import Network
 import SwiftUI
@@ -70,16 +71,17 @@ extension BeanStore {
         try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: work) }
 
-        let args = ["--no-playlist", "--no-warnings", "--newline", "--progress-template", "BP %(progress._percent_str)s",
-                    "-f", "bestaudio/best", "-x", "--audio-format", "m4a",
-                    "--write-info-json", "--write-subs", "--sub-langs", "zh-Hans,zh-CN,zh,zh-Hant,zh-TW,en",
-                    "--sub-format", "vtt/srt/best", "--convert-subs", "vtt",
-                    "-o", work.appendingPathComponent("media.%(ext)s").path, url]
+        let args = Self.ytdlpArgs(output: work.appendingPathComponent("media.%(ext)s").path, url: url)
         let onLine: @Sendable (String) -> Void = { [weak self] line in
             // 进度行形如「BP  43.2%」
             guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
             Task { @MainActor in
-                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) { self?.linkJobs[k].progress = percent / 100 }
+                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) {
+                    // 迟到的下载回调不能把已经进入转码/校验的单一任务退回下载阶段。
+                    guard ProgressGate.isDownloadCallback(phase: self?.linkJobs[k].phase ?? "") else { return }
+                    let next = 0.85 * percent / 100
+                    self?.linkJobs[k].progress = ProgressGate.apply(next, after: self?.linkJobs[k].progress)
+                }
             }
         }
         // 在豆仓里登录过这个平台：带上登录状态
@@ -119,11 +121,13 @@ extension BeanStore {
 
         // 标题、作者从 yt-dlp 写下的信息文件里读
         var title = "", author = "", page = url
+        var infoDuration: Double?
         if let info = files.first(where: { $0.lastPathComponent.hasSuffix(".info.json") }),
            let data = try? Data(contentsOf: info), let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             title = (json["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             author = (json["uploader"] as? String ?? json["channel"] as? String ?? json["creator"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             page = json["webpage_url"] as? String ?? url
+            infoDuration = (json["duration"] as? NSNumber).map(\.doubleValue)
         }
         // 平台自带的人工字幕：按中文优先挑一份
         let subs = files.filter { $0.pathExtension.lowercased() == "vtt" }
@@ -131,40 +135,253 @@ extension BeanStore {
         let best = subs.min { a, b in
             (order.firstIndex { a.lastPathComponent.contains(".\($0).") } ?? 99) < (order.firstIndex { b.lastPathComponent.contains(".\($0).") } ?? 99)
         }
-        let cues = best.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.map(SubtitleParser.parse) ?? []
-        finishLinkImport(id, audio: audio, title: title, author: author, page: page, platform: platform, cues: cues, fetchVideo: true)
+        // 碎字幕按句合并：3,599 条 2 秒碎片收敛为数百句，浏览/搜索/AI 分析都跟着受益。
+        let cues = SubtitleParser.coalesce(best.flatMap { try? String(contentsOf: $0, encoding: .utf8) }.map(SubtitleParser.parse) ?? [])
+        // 取两者较大值：info.json 的 duration 有时缺失或偏短，字幕末句时间戳反而更接近真实总长。
+        let subtitleEnd = cues.last?.end ?? cues.last?.start
+        let expected = [infoDuration, subtitleEnd].compactMap { $0 }.max()
+        let usableAudio = await recoverTruncatedAudio(id, audio: audio, expected: expected, work: work,
+                                                       url: url, login: login, routes: routes, tool: tool)
+        await finishLinkImport(id, audio: usableAudio, title: title, author: author, page: page, platform: platform,
+                               cues: cues, fetchVideo: true, expectedDuration: expected)
+    }
+
+    /// 一律落原生音轨：不再 -x --audio-format m4a 二次转码（两次有损编码 + 白等的耗时）。
+    /// CoreAudio 直接解不了的编码由 transcodeToMono16kWAV 里的 ffmpeg 单次转 16k WAV。
+    nonisolated static func ytdlpArgs(output: String, url: String) -> [String] {
+        ["--no-playlist", "--no-warnings", "--newline", "--progress-template", "BP %(progress._percent_str)s",
+         "--retries", "5", "--fragment-retries", "10", "--retry-sleep", "fragment:exp=1:10",
+         "--abort-on-unavailable-fragment", "--concurrent-fragments", "4",
+         "-f", "bestaudio[ext=m4a]/bestaudio/best",
+         "--write-info-json", "--write-subs", "--sub-langs", "zh-Hans,zh-CN,zh,zh-Hant,zh-TW,en",
+         "--sub-format", "vtt/srt/best", "--convert-subs", "vtt",
+         "-o", output, url]
+    }
+
+    /// 存量素材音频不完整时按需重下：只替换音频文件与时长，标题、纪要、字幕、重点标记全部保留。
+    func redownloadMaterialAudio(_ id: UInt32) {
+        guard let rec = recordings.first(where: { $0.id == id }), rec.isMaterial, let source = rec.source,
+              stages[id] == nil else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.redownloadMaterialAudioBody(id, source: source)
+        }
+    }
+
+    private func redownloadMaterialAudioBody(_ id: UInt32, source: String) async {
+        stages[id] = .queued
+        defer { stages[id] = nil }
+        guard let tool = await Self.findTool("yt-dlp") else {
+            problem = Problem(title: String(localized: "没找到下载工具 yt-dlp"),
+                              detail: String(localized: "在终端里运行 brew install yt-dlp ffmpeg 后重试。"))
+            return
+        }
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("beanpod-redownload-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: work) }
+        let platform = LinkTools.platform(of: source)
+        let args = Self.ytdlpArgs(output: work.appendingPathComponent("media.%(ext)s").path, url: source)
+        let cookies = Self.cookieFile(platform)
+        let login = FileManager.default.fileExists(atPath: cookies.path) ? ["--cookies", cookies.path] : []
+        // 和 runLink 一样换网络路线重试：国内平台先直连，国外平台先按系统代理设置。
+        let direct = ["--proxy", ""]
+        let routes: [[String]] = Self.domesticPlatforms.contains(platform) ? [direct, [], direct] : [[], direct, []]
+        func mediaFiles() -> [URL] {
+            ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [])
+                .filter { ["m4a", "mp3", "opus", "ogg", "wav", "aac", "flac", "webm", "mp4"].contains($0.pathExtension.lowercased())
+                    && !$0.lastPathComponent.contains(".info.") }
+        }
+        var result = await Self.runTool(tool, login + routes[0] + args, onLine: { _ in })
+        for (n, route) in routes.dropFirst().enumerated() {
+            guard result.status != 0,
+                  Self.looksLikeNetworkTrouble(result.errors) || Self.needsLogin(result.errors) || Self.looksLikeRegionBlock(result.errors) else { break }
+            addLog("重新下载第 \(n + 2) 次（\(route.isEmpty ? "按系统代理设置" : "直连")），上次：\(result.errors.suffix(100))")
+            for file in mediaFiles() { try? FileManager.default.removeItem(at: file) }
+            result = await Self.runTool(tool, login + route + args, onLine: { _ in })
+        }
+        guard result.status == 0, let audio = mediaFiles().first else {
+            addLog("重新下载音频失败：\(result.errors.suffix(240))")
+            problem = Problem(title: String(localized: "音频没下下来"), detail: String(localized: "原链接这次没拿到声音。文字稿和笔记都留着，可以过一会儿再试。"))
+            return
+        }
+        // 校验依据：info.json 标称时长、字幕末句、旧音频实测时长三者取最大；候选实测值不参与"原片"基准。
+        let expected = await Self.referenceDuration(work: work, oldAudio: wavURL(id))
+        let dest = wavURL(id)
+        let temp = dest.deletingLastPathComponent()
+            .appendingPathComponent(".\(dest.lastPathComponent).redownload.\(UUID().uuidString).wav.tmp")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let res: WAVWriteResult
+        do {
+            res = try await Task.detached(priority: .userInitiated) {
+                try AudioStream.transcodeToMono16kWAV(from: audio, to: temp, minSamples: 1601)
+            }.value
+        } catch {
+            problem = Problem(title: String(localized: "音频没能转换"), detail: String(localized: "旧音频和笔记都留着，可以再试一次。\n\(error.localizedDescription)"))
+            return
+        }
+        // 候选先落到临时文件：读不出来或时长不足时，旧 WAV 与库内时长都不动。
+        let measured = await Self.probeDurationAsync(temp) ?? res.duration
+        if let expected, expected >= 60, measured < expected * 0.85 {
+            problem = Problem(
+                title: String(localized: "音频仍不完整：仅拿到 \(Int(measured)) 秒 / 原片 \(Int(expected)) 秒"),
+                detail: String(localized: "旧音频、标题、纪要、字幕和重点标记都保留着，可以在素材详情里再点「重新下载音频」。")
+            )
+            return
+        }
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.replaceItemAt(dest, withItemAt: temp)
+            } else {
+                try FileManager.default.moveItem(at: temp, to: dest)
+            }
+        } catch {
+            problem = Problem(title: String(localized: "音频没能替换"), detail: String(localized: "旧音频和笔记都留着，可以再试一次。\n\(error.localizedDescription)"))
+            return
+        }
+        if let i = recordings.firstIndex(where: { $0.id == id }) {
+            recordings[i].duration = measured
+            recordings[i].downloaded = true
+            saveLibrary()
+        }
+        addLog("素材 \(id) 音频重新下载完成：\(Int(measured))s" + (expected.map { " / 原片 \(Int($0))s" } ?? ""))
+        toast("checkmark.circle.fill", String(localized: "音频补好了，笔记和字幕都留着"))
+    }
+
+    /// 重下时的"原片时长"基准：metadata 与旧音频实测取最大，候选音频的实测值不参与。
+    nonisolated static func referenceDuration(work: URL, oldAudio: URL) async -> Double? {
+        let files = (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? []
+        let info = files.first(where: { $0.lastPathComponent.hasSuffix(".info.json") }).flatMap { try? Data(contentsOf: $0) }
+        let vtt = files.first(where: { $0.pathExtension.lowercased() == "vtt" }).flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        return LinkMetadata.referenceDuration(infoJSON: info, vtt: vtt,
+                                              oldAudioDuration: await probeDurationAsync(oldAudio))
+    }
+
+    nonisolated static func audioDuration(_ url: URL) -> Double? {
+        guard let file = try? AVAudioFile(forReading: url), file.length > 0 else { return nil }
+        return Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    /// CoreAudio 打不开 webm/opus 等原生流时，用 ffprobe 读时长；再不行转 16k WAV 后核验真实时长。
+    nonisolated static func probeDurationAsync(_ url: URL) async -> Double? {
+        if let direct = audioDuration(url) { return direct }
+        guard let ffprobe = await findTool("ffprobe") else { return nil }
+        let r = await runTool(ffprobe, ["-v", "error", "-show_entries", "format=duration",
+                                        "-of", "default=nw=1:nk=1", url.path]) { _ in }
+        let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard r.status == 0, let seconds = Double(text), seconds > 0 else { return nil }
+        return seconds
+    }
+
+    /// 音频明显短于原片/字幕时先尝试补齐：ffmpeg 强解一遍 → 换一条网络路线重下一次（最多一次）。
+    /// 都补不齐也不静默放行，由 finishLinkImport 弹明确告警。
+    private func recoverTruncatedAudio(_ id: UUID, audio: URL, expected: Double?, work: URL,
+                                       url: String, login: [String], routes: [[String]], tool: String) async -> URL {
+        guard let expected, expected >= 60 else { return audio }
+        var actual = await Self.probeDurationAsync(audio) ?? 0
+        if actual <= 0 {
+            // webm/opus 等流 CoreAudio 与 ffprobe 都可能读不出，先转 WAV 再按真实样本数核验。
+            let probeWAV = work.appendingPathComponent("probe.wav")
+            if let result = try? AudioStream.transcodeToMono16kWAV(from: audio, to: probeWAV, minSamples: 1601) {
+                actual = result.duration
+            }
+        }
+        guard actual > 0, actual < expected * 0.85 else { return audio }
+        addLog("音频疑似截断：收到 \(Int(actual))s / 原片 \(Int(expected))s，先用 ffmpeg 全量重解")
+        if let ffmpeg = await Self.findTool("ffmpeg") {
+            let retry = work.appendingPathComponent("recovered.wav")
+            let r = await Self.runTool(ffmpeg, ["-v", "error", "-y", "-i", audio.path, "-vn", "-ar", "16000",
+                                                "-ac", "1", "-c:a", "pcm_s16le", "-f", "wav", retry.path]) { _ in }
+            if r.status == 0, let fixed = await Self.probeDurationAsync(retry), fixed >= expected * 0.85 { return retry }
+        }
+        // 源本身就不全：换一条网络路线再下一次，下载到独立子目录，避免 yt-dlp 见到旧 media.* 直接跳过。
+        guard let route = routes.first(where: { $0 != routes[0] }) else { return audio }
+        let retryDir = work.appendingPathComponent("retry", isDirectory: true)
+        try? FileManager.default.createDirectory(at: retryDir, withIntermediateDirectories: true)
+        let retryArgs = Self.ytdlpArgs(output: retryDir.appendingPathComponent("media.%(ext)s").path, url: url)
+        let onProgress: @Sendable (String) -> Void = { [weak self] line in
+            guard line.hasPrefix("BP"), let percent = Double(line.dropFirst(2).replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) else { return }
+            Task { @MainActor in
+                if let k = self?.linkJobs.firstIndex(where: { $0.id == id }) {
+                    // 迟到的下载回调不能把已经进入转码/校验的单一任务退回下载阶段。
+                    guard ProgressGate.isDownloadCallback(phase: self?.linkJobs[k].phase ?? "") else { return }
+                    let next = 0.85 * percent / 100
+                    self?.linkJobs[k].progress = ProgressGate.apply(next, after: self?.linkJobs[k].progress)
+                }
+            }
+        }
+        let again = await Self.runTool(tool, login + route + retryArgs, onLine: onProgress)
+        if again.status == 0,
+           let fresh = (try? FileManager.default.contentsOfDirectory(at: retryDir, includingPropertiesForKeys: nil))?
+               .first(where: { ["m4a", "mp3", "opus", "ogg", "wav", "aac", "flac", "webm", "mp4"].contains($0.pathExtension.lowercased())
+                   && !$0.lastPathComponent.contains(".info.") }),
+           let redone = await Self.probeDurationAsync(fresh), redone >= expected * 0.85 { return fresh }
+        return audio
     }
 
     /// 声音拿到之后：放进录音库，标好来源，交给整理。
     /// video：手上已有的视频文件（按规则决定留不留画面）；fetchVideo：只下了声音，要留画面时另外去下一份（yt-dlp 那一路）。
     func finishLinkImport(_ id: UUID, audio: URL, title: String, author: String, page: String, platform: String, cues: [SubtitleParser.Cue],
-                          video: URL? = nil, fetchVideo: Bool = false) {
-        if let k = linkJobs.firstIndex(where: { $0.id == id }) { linkJobs[k].title = title; linkJobs[k].progress = 1 }
+                          video: URL? = nil, fetchVideo: Bool = false, expectedDuration: Double? = nil) async {
+        if let k = linkJobs.firstIndex(where: { $0.id == id }) {
+            linkJobs[k].title = title
+            linkJobs[k].phase = "正在转换音频格式"
+            linkJobs[k].progress = 0.85   // 下载已占满 0–85%，转码从 85% 起
+        }
         // 贴的是短链时，导入前认不出是哪条；解析出作品页后再查一次，导入过的不再放一份
         if let old = importedRecording(for: page) {
             addLog("链接导入：「\(title)」之前导入过（\(old.id)），这次下的不留")
             toast("checkmark.circle", String(localized: "导入过了，在素材里：\(String((old.title ?? title).prefix(18)))"))
             return
         }
-        let before = Set(recordings.map(\.id))
-        importFile(audio, consume: true, processNow: false)
-        guard let k = recordings.firstIndex(where: { !before.contains($0.id) }) else {
+        let transcodeProgress: @Sendable (Double?) -> Void = { [weak self] p in
+            Task { @MainActor in
+                guard let self, let k = self.linkJobs.firstIndex(where: { $0.id == id }) else { return }
+                self.linkJobs[k].phase = "正在转换音频格式"
+                if let p {
+                    let next = 0.85 + 0.15 * p
+                    self.linkJobs[k].progress = ProgressGate.apply(next, after: self.linkJobs[k].progress)
+                } else {
+                    self.linkJobs[k].progress = nil   // 未知进度：UI 用流动条，不虚标
+                }
+            }
+        }
+        guard let rid = await importFileAsync(audio, consume: true, processNow: false, onProgress: transcodeProgress),
+              let k = recordings.firstIndex(where: { $0.id == rid }) else {
             problem = Problem(title: String(localized: "这条\(platform)链接没能导入"), detail: String(localized: "声音下下来了，但豆仓读不出这个音频文件。"))
             return
         }
-        let rid = recordings[k].id
         recordings[k].title = title.isEmpty ? nil : String(title.prefix(80))
         recordings[k].titleEdited = !title.isEmpty        // 原作者起的标题留着，整理时不换
         recordings[k].origin = author.isEmpty ? platform : "\(platform) · @\(author)"
         recordings[k].source = page
+        // 时长核验：缺失超过 15% 只呈现「音频不完整」与重下入口，绝不进入校验完成/成功提示。
+        let audioComplete: Bool
+        if let expected = expectedDuration, expected >= 60, recordings[k].duration < expected * 0.85 {
+            let got = Int(recordings[k].duration), total = Int(expected)
+            audioComplete = false
+            addLog("素材音频不完整：\(got)s / \(total)s（\(rid)）")
+            problem = Problem(
+                title: String(localized: "音频不完整：仅下载到 \(got) 秒 / 原片 \(total) 秒"),
+                detail: String(localized: "自动重解和换线路重下后仍然缺了一截。文字稿和字幕已保留，可以在这条素材详情的「⋯」里点「重新下载音频」再试一次。")
+            )
+        } else {
+            audioComplete = true
+        }
         if cues.count >= 3 {
             recordings[k].segments = cues.map { Segment(start: $0.start, text: applyVocabulary($0.text)) }
             recordings[k].transcript = recordings[k].segments.map(\.text).joined(separator: "\n")
             recordings[k].transcribedBy = "平台字幕"
         }
+        // 核验与入库都通过才置 100% 并提示成功；不完整素材只保留告警与重下入口。
+        if audioComplete, let k = linkJobs.firstIndex(where: { $0.id == id }) {
+            linkJobs[k].phase = "校验完成"
+            linkJobs[k].progress = 1
+        }
         saveLibrary()
-        addLog("链接导入完成：\(rid)「\(title)」\(cues.count >= 3 ? "，用了平台字幕 \(cues.count) 句" : "")")
-        toast("checkmark.circle.fill", String(localized: "导入好了：\(title.isEmpty ? platform : String(title.prefix(18)))"))
+        if audioComplete {
+            addLog("链接导入完成：\(rid)「\(title)」\(cues.count >= 3 ? "，用了平台字幕 \(cues.count) 句" : "")")
+            toast("checkmark.circle.fill", String(localized: "导入好了：\(title.isEmpty ? platform : String(title.prefix(18)))"))
+        }
         // 画面：按设置（和导入时的勾选）决定留不留
         let override = linkJobs.first { $0.id == id }?.keepVideo
         if let video, video != audio {
@@ -678,8 +895,8 @@ extension BeanStore {
         if let k = linkJobs.firstIndex(where: { $0.id == id }) { linkJobs[k].progress = 0.8 }
 
         let audio = await audioTrack(of: media, in: work) ?? media
-        finishLinkImport(id, audio: audio, title: found.title, author: found.author,
-                         page: "https://www.douyin.com/video/\(found.awemeId)", platform: "抖音", cues: [], video: media)
+        await finishLinkImport(id, audio: audio, title: found.title, author: found.author,
+                               page: "https://www.douyin.com/video/\(found.awemeId)", platform: "抖音", cues: [], video: media)
         return true
     }
 }

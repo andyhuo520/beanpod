@@ -26,6 +26,8 @@ final class BeanStore {
     var projects: [Project] = []
     /// 正在从链接导入的内容（见 App/LinkImport.swift，目前只有 Mac 上有）。
     var linkJobs: [LinkJob] = []
+    /// 本地文件转码导入任务（真实转码进度）。
+    var importJobs: [ImportJob] = []
     @ObservationIgnored var linkWorker: Task<Void, Never>?
     /// 有一条链接要登录才能下，等用户去登录。
     var linkLogin: LinkLoginRequest?
@@ -116,8 +118,23 @@ final class BeanStore {
     /// 最近删除（Trash.swift）：本机删掉的录音放 7 天，可以恢复。
     var trash: [TrashedRecording] = []
 
+    // 人物（PeopleDB.swift / PeopleStore.swift）：跨录音人物身份的唯一权威源
+    /// 打开失败时为 nil，界面降级为手工人物维护，不阻断原有转写/播放。
+    @ObservationIgnored var peopleDB: PeopleDB?
+    var people: [Person] = [] { didSet { refreshPeopleVisibilityCache() } }
+    var peopleError: String?
+    var startupUpgradeError: String?
+    /// 侧栏计数与人物页待认识列表只读这两个内存缓存，渲染期不再逐卡查 SQLite。
+    var visiblePendingIDs: Set<UUID> = []
+    var pendingPeopleCountCache = 0
+    var pendingPeopleCount: Int { pendingPeopleCountCache }
+    #if os(macOS)
+    /// 声纹分人后尚未建卡、等场景确定再决定是否升格的新声音（按录音 id 缓存）。
+    @ObservationIgnored var pendingStrangerCandidates: [UInt32: [StrangerCandidate]] = [:]
+    #endif
+
     // 录音
-    var recordings: [Recording] = []
+    var recordings: [Recording] = [] { didSet { refreshPeopleVisibilityCache() } }
     /// 自己录的（不含从链接导入的素材）。录音页、总览只看这些；素材只在素材库里
     var ownRecordings: [Recording] { recordings.filter { !$0.isMaterial && !$0.isDictation } }
     /// 语音输入记下的（侧栏「语音输入」）。
@@ -126,16 +143,37 @@ final class BeanStore {
     var knowledgeRecordings: [Recording] { settings.dictationInKnowledge ? recordings : recordings.filter { !$0.isDictation } }
     var loadingList = false
     var pull: PullProgress?
+    /// BLE 切片解析/解密在专用串行队列上做，主线程只收合并后的字节与节流的进度。
+    @ObservationIgnored private let pullQueue = DispatchQueue(label: "com.beanpod.pull", qos: .userInitiated)
+    @ObservationIgnored private var lastPullPublish = Date.distantPast
+    @ObservationIgnored private var lastSliceLog = Date.distantPast
+    /// library.json 的后台防抖写盘：主 actor 只做值快照，编码与原子写都在这条队列上。
+    @ObservationIgnored private let saveQueue = DispatchQueue(label: "com.beanpod.library-save", qos: .utility)
+    @ObservationIgnored private var saveWork: DispatchWorkItem?
     var queue: [UInt32] = []
     /// 每条录音当前处在流水线的哪一步；不在表里就是空闲。
     var stages: [UInt32: Stage] = [:] { didSet { trackStages(from: oldValue) } }
+    /// 等待本次成功纪要落定后才写入 noteStyle 的风格；失败不提交，可用同一风格重试。
+    var pendingNoteStyles: [UInt32: String] = [:]
     /// 每条录音当前这一步是什么时候开始的（ProcessingETA.swift 估剩余时间用）
     @ObservationIgnored var stageSince: [UInt32: Date] = [:]
+    /// 最近一次阶段百分比前移的时刻；终稿停在 85% 时用它判断是否超时等待。
+    @ObservationIgnored var stageProgressAt: [UInt32: Date] = [:]
     /// 这一批从什么时候开始处理的；都处理完了为空
     var batchSince: Date?
-    /// 模型下载（ModelDownloader.swift）：转写模型、本机整理模型各一个。
+    /// 模型下载（ModelDownloader.swift）：转写模型、本机整理模型、声纹模型各一个。
     var asrJob: DownloadJob?
     var llmJob: DownloadJob?
+    #if os(macOS)
+    var speakerJob: DownloadJob?
+    /// 语音降噪模型（Silero VAD）是可选补充件：缺它不阻断旧两件套用户分人。
+    var vadJob: DownloadJob?
+    var vadModelReady = false
+    /// 声纹模型是否就绪（分割 + 声纹向量都在）。存起来而不是每次查磁盘，界面才跟得上下载完成。
+    var speakerModelsReady = false
+    #endif
+    /// 人物库有增删改时加一，界面据此刷新样本数、时间线和资料。
+    var peopleRevision = 0 { didSet { refreshPeopleVisibilityCache() } }
     var modelDownload: Double? { asrJob?.fraction }
     var llmDownload: Double? { llmJob?.fraction }
     /// 正在保存或下载画面的素材（VideoKeep.swift）。
@@ -146,6 +184,11 @@ final class BeanStore {
     var serverInstall: String?
     var localLLMReady = false
     var asrAvailable = false
+    var polishing: Set<UInt32> = []
+    var usageEntries: [LLMUsageEntry] = []
+    /// 独立存储的今日数字人生复盘，按 dayKey 索引；不写进 library.json。
+    var digests: [String: DailyDigest] = [:]
+    var generatingDigestDay: String?
 
     // 知识库问答
     var answer: String?
@@ -154,10 +197,19 @@ final class BeanStore {
 
     let settings = AppSettings()
 
-    enum Stage: Equatable { case queued, transcribing(Double), analyzing }
+    enum Stage: Equatable {
+        case queued
+        case diarizing(Double)        // VAD 0–15%，Pyannote 15–80%，声纹 80–100%
+        case transcribing(Double?)    // 本机/云端有进度；系统识别 nil 显示流动条
+        case analyzing(Double?)       // 分块 0.10+0.70*done/total，终稿 0.85；短文 nil
+        case polishing(Double)        // 按 30 句批次
+        case extractingPeople
+    }
 
     // 播放
     var playingID: UInt32?
+    /// 正在播的受管声音样本文件名（和录音播放互斥）。
+    var playingSampleFile: String?
     var isPlaying = false
     var playhead: TimeInterval = 0
 
@@ -167,13 +219,13 @@ final class BeanStore {
         var detail = ""
         var action: Action?
         enum Action: Equatable {
-            case settings, device, download(UInt32), process(UInt32), screenPermission, micPermission
+            case settings, device, download(UInt32), process(UInt32), polish(UInt32), screenPermission, micPermission
             var label: String {
                 switch self {
                 case .settings: String(localized: "打开设置")
                 case .device: String(localized: "去设备页")
                 case .download: String(localized: "重新下载")
-                case .process: String(localized: "再试一次")
+                case .process, .polish: String(localized: "再试一次")
                 case .screenPermission, .micPermission: String(localized: "打开系统设置")
                 }
             }
@@ -195,6 +247,7 @@ final class BeanStore {
         switch action {
         case .download(let id): download(id)
         case .process(let id): process(id)
+        case .polish(let id): polishRecording(id)
         #if os(macOS)
         case .screenPermission:
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
@@ -248,6 +301,14 @@ final class BeanStore {
     @ObservationIgnored var retranscribing: Set<UInt32> = []
     /// 这几条重新转写时走云端（录音页「交给云端重转」），不管平时用哪个引擎。
     @ObservationIgnored var viaCloud: Set<UInt32> = []
+    @ObservationIgnored var importingFiles: Set<String> = []
+    @ObservationIgnored var reservedImportIDs: Set<UInt32> = []
+    var importingCount = 0
+    #if os(macOS)
+    @ObservationIgnored var mcpServerProcess: Process?
+    @ObservationIgnored var terminationObserver: NSObjectProtocol?
+    var mcpServerRunning = false
+    #endif
 
     private struct PullJob {
         let id: UInt32
@@ -270,21 +331,63 @@ final class BeanStore {
     /// 给 README 截图用，不碰真实录音（示例库由 scripts/make-demo-library.py 生成）。
     nonisolated static let demo = CommandLine.arguments.contains("-demo")
 
+    /// 隔离数据根目录：启动参数 `-data-dir <绝对路径>`（优先）或环境变量 `BEANPOD_DATA_DIR`。
+    /// 测试与自动化验收完全写入该目录（Recordings/、People/ 等都在其下），不碰正式库。优先级高于 `-demo`。
+    /// QA 启动请用 `--args -demo -data-dir <独立测试目录>`：`-demo` 关蓝牙/MCP/飞书，`-data-dir` 指到临时库，二者缺一不可
+    /// （只传 `-data-dir` 会照常连录音豆、列出设备录音；只传 `-demo` 会读固定的示例库）。
+    nonisolated static let dataDir: URL? = {
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "-data-dir"), i + 1 < args.count, !args[i + 1].isEmpty {
+            return URL(fileURLWithPath: args[i + 1], isDirectory: true)
+        }
+        if let env = ProcessInfo.processInfo.environment["BEANPOD_DATA_DIR"], !env.isEmpty {
+            return URL(fileURLWithPath: env, isDirectory: true)
+        }
+        return nil
+    }()
+
     let folder: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let dir = base.appendingPathComponent(BeanStore.demo ? "BeanPod/Demo/Recordings" : "BeanPod/Recordings", isDirectory: true)
+        let dir: URL
+        if let dataDir = BeanStore.dataDir {
+            dir = dataDir.appendingPathComponent("Recordings", isDirectory: true)
+        } else {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            dir = base.appendingPathComponent(BeanStore.demo ? "BeanPod/Demo/Recordings" : "BeanPod/Recordings", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }()
+
+    /// 数据根目录：Recordings 与其平行的 People 等目录都放这里。
+    var dataRoot: URL {
+        if let dataDir = BeanStore.dataDir { return dataDir }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent(BeanStore.demo ? "BeanPod/Demo" : "BeanPod", isDirectory: true)
+    }
 
     init() {
         loadLibrary()
         loadTrash()
         loadProjects()
+        loadPeople()
+        guard startupUpgradeError == nil else { return }
+        // 人物卡上次关闭前可能改过名/合并过：启动时把录音里的说话人标签和人物名单对齐一次
+        syncPeopleToLibrary()
+        loadUsageLedger()
+        loadDigests()
         refreshASRAvailability()
         watchInbox()
         #if os(macOS)
-        if !Self.demo { installCLI(); startMCPServer() }
+        if !Self.demo {
+            installCLI()
+            if settings.httpMCPEnabled { startMCPServer() }
+        }
+        terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushLibrarySync()   // 300 ms 防抖窗口内的修改也在退出前落盘
+                if !Self.demo { self?.stopMCPServer() }
+            }
+        }
         #endif
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
@@ -453,6 +556,7 @@ final class BeanStore {
     }
 
     func startRecording() {
+        guard startupUpgradeError == nil else { return }
         if justRecorded != nil { keepJustRecorded() }   // 上一条还没说留不留就又开始录了：当作留着
         // 录音豆没连上：直接用这台 Mac 的麦克风录
         if link != .ready || preferMac, recState == .idle { startMacRecording(); return }
@@ -756,40 +860,67 @@ final class BeanStore {
             job = j
             if j.encrypted, j.decryptor == nil { failPull(j.id, String(localized: "这条录音是加密的，但密钥没协商成功。请断开重连后再试。")) }
         case (0x1A, 0x08), (0x1A, 0x12):
-            guard var j = job else { return }
-            j.packets += 1
-            if j.packets <= 3 || j.packets % 100 == 0 {
-                addLog("← 切片包 #\(j.packets) 长 \(p.raw.count)：\(p.raw.prefix(40).hex)")
+            guard let j = job else { return }
+            let expectedID = j.id, decryptor = j.decryptor, packet = p
+            // 解析 + AES 解密移出主 actor；只有合并后的字节和节流后的进度回到界面。
+            pullQueue.async { [weak self] in
+                var marks: Set<UInt32> = []
+                var slices: [(offset: Int, bytes: [UInt8])] = []
+                for s in Slice.parse(packet) {
+                    if s.marked { marks.insert(s.sequence) }
+                    guard s.offset < 512 * 1024 * 1024 else { continue }
+                    slices.append((s.offset, decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data))
+                }
+                let rawCount = packet.raw.count
+                Task { @MainActor [weak self] in
+                    guard let self, var cur = self.job, cur.id == expectedID else { return }
+                    cur.packets += 1
+                    for m in marks { cur.marks.insert(m) }
+                    for slice in slices {
+                        // 按序号落位：丢包处留空，重传的覆盖原位置
+                        if slice.offset > cur.data.count { cur.data.append(Data(count: slice.offset - cur.data.count)) }
+                        if slice.offset == cur.data.count { cur.data.append(contentsOf: slice.bytes) }
+                        else {
+                            cur.data.replaceSubrange(slice.offset..<min(slice.offset + slice.bytes.count, cur.data.count),
+                                                     with: slice.bytes.prefix(cur.data.count - slice.offset))
+                        }
+                    }
+                    cur.lastActivity = .now
+                    self.job = cur
+                    let now = Date.now
+                    if now.timeIntervalSince(self.lastPullPublish) >= 0.25 {
+                        self.lastPullPublish = now
+                        self.pull = PullProgress(id: cur.id, received: cur.data.count, expected: cur.expected)
+                    }
+                    if now.timeIntervalSince(self.lastSliceLog) >= 0.25 {
+                        self.lastSliceLog = now
+                        self.addLog("← 切片包 #\(cur.packets) 长 \(rawCount)：\(packet.raw.prefix(40).hex)")
+                    }
+                    if cur.expected > 0, cur.data.count >= cur.expected { self.finishPull() }
+                }
             }
-            for s in Slice.parse(p) {
-                if s.marked { j.marks.insert(s.sequence) }
-                let plain = j.decryptor?.decrypt(s.data, sequence: s.sequence) ?? s.data
-                // 按序号落位：丢包处留空，重传的覆盖原位置
-                guard s.offset < 512 * 1024 * 1024 else { continue }
-                if s.offset > j.data.count { j.data.append(Data(count: s.offset - j.data.count)) }
-                if s.offset == j.data.count { j.data.append(contentsOf: plain) }
-                else { j.data.replaceSubrange(s.offset..<min(s.offset + plain.count, j.data.count), with: plain.prefix(j.data.count - s.offset)) }
-            }
-            j.lastActivity = .now
-            job = j
-            pull = PullProgress(id: j.id, received: j.data.count, expected: j.expected)
-            if j.expected > 0, j.data.count >= j.expected { finishPull() }
         case (0x1A, 0x0A):
-            guard var j = job else { return }
-            // 中途暂停过的录音，设备传到一段的结尾就会报「传完了」。没拿全就从断点接着要，
-            // 直到拿全，或者续传也不再有新数据为止。
-            if j.expected > 0, Double(j.data.count) < Double(j.expected) * 0.98, j.data.count > j.sizeAtResume, j.resumes < 200 {
-                j.resumes += 1
-                j.sizeAtResume = j.data.count
-                j.lastActivity = .now
-                job = j
-                addLog("录音还没传全（\(j.data.count) / \(j.expected)），第 \(j.resumes) 次续传")
-                ble.send(Command.pullFile(j.id, offset: UInt32(j.data.count / 160 * 166)))
-            } else {
-                finishPull()
+            // 排在切片队列后面：确保「传完了」不会抢在前面的切片合并之前执行。
+            pullQueue.async { [weak self] in
+                Task { @MainActor [weak self] in self?.completeTransfer() }
             }
         default:
             break
+        }
+    }
+
+    /// 设备说传完了：中途暂停过的录音没拿全就从断点接着要，直到拿全或续传不再有新数据。
+    private func completeTransfer() {
+        guard var j = job else { return }
+        if j.expected > 0, Double(j.data.count) < Double(j.expected) * 0.98, j.data.count > j.sizeAtResume, j.resumes < 200 {
+            j.resumes += 1
+            j.sizeAtResume = j.data.count
+            j.lastActivity = .now
+            job = j
+            addLog("录音还没传全（\(j.data.count) / \(j.expected)），第 \(j.resumes) 次续传")
+            ble.send(Command.pullFile(j.id, offset: UInt32(j.data.count / 160 * 166)))
+        } else {
+            finishPull()
         }
     }
 
@@ -959,10 +1090,51 @@ final class BeanStore {
             problem = Problem(title: String(localized: "这条录音没传完整"), detail: String(localized: "蓝牙中途断了一下，只收到 \(j.expected > 0 ? j.data.count * 100 / j.expected : 0)%。录音还在录音豆里，没有丢。"), action: .download(j.id))
             return
         }
-        storeAudio(id: j.id, data: j.data, sliceMarks: j.marks)
+        let marks = j.marks
+        Task { [weak self] in await self?.storeAudioAsync(id: j.id, data: j.data, sliceMarks: marks) }
     }
 
-    /// 把收齐的音频存成文件、记进录音库。蓝牙下载和 Wi‑Fi 快传共用。
+    /// 异步落盘版：OggOpus 封装与 Opus 解码在后台串行执行，主 actor 只做结果回填。
+    @discardableResult
+    func storeAudioAsync(id: UInt32, data: Data, sliceMarks: Set<UInt32>, processNow: Bool = true) async -> Bool {
+        let usable = data.count / OggOpus.frameSize * OggOpus.frameSize
+        guard usable > 0 else { return false }
+        let packets = OggOpus.frames(fromRaw: data.prefix(usable))
+        var marks = sliceMarks.map { Double($0) * 0.02 }
+        if let k = pendingMarks.firstIndex(where: { m in
+            m.file == id || (recordings.first(where: { $0.id == id })?.date.map { abs($0.timeIntervalSince(m.start)) < 15 } ?? false)
+        }) { marks += pendingMarks.remove(at: k).marks }
+        let ogg = oggURL(id), wav = wavURL(id)
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<Double, NSError> in
+            do {
+                try OggOpus.mux(packets: packets).write(to: ogg, options: .atomic)
+                return .success(try OpusDecoder.writeWAV(packets: packets, to: wav))
+            } catch {
+                return .failure(error as NSError)
+            }
+        }.value
+        switch result {
+        case .success(let seconds):
+            if let i = recordings.firstIndex(where: { $0.id == id }) {
+                recordings[i].downloaded = true
+                recordings[i].duration = seconds
+                recordings[i].marks = Self.mergeMarks(marks.filter { $0 <= seconds + 1 })
+                if !recordings[i].marks.isEmpty { addLog("这条录音有 \(recordings[i].marks.count) 个重点标记") }
+            }
+            saveLibrary()
+            if processNow, settings.autoProcess { process(id) }
+            return true
+        case .failure(let error):
+            let message = error.localizedDescription
+            addLog("保存失败，清掉半成品文件 \(id)：\(message)")
+            try? FileManager.default.removeItem(at: ogg)
+            try? FileManager.default.removeItem(at: wav)
+            problem = Problem(title: String(localized: "录音没能存到这台 Mac"), detail: String(localized: "\(message)\n看看磁盘是不是满了。录音还在录音豆里，腾出空间后可以重新下载。"), action: .download(id))
+            return false
+        }
+    }
+
+    /// 把收齐的音频存成文件、记进录音库（同步版，Wi‑Fi 快传收尾用）。
     /// `processNow` 为 false 时先不转写整理（快传期间电脑不在原来的网络上，云端模型连不到）。
     @discardableResult
     func storeAudio(id: UInt32, data: Data, sliceMarks: Set<UInt32>, processNow: Bool = true) -> Bool {
@@ -1009,6 +1181,44 @@ final class BeanStore {
     func oggURL(_ id: UInt32) -> URL { folder.appendingPathComponent("\(id).ogg") }
     func wavURL(_ id: UInt32) -> URL { folder.appendingPathComponent("\(id).wav") }
     private var libraryURL: URL { folder.appendingPathComponent("library.json") }
+    var usageLedgerURL: URL { folder.appendingPathComponent("llm_usage.json") }
+
+    var usageSummary: LLMUsageSummary { LLMUsageLedger.summarize(usageEntries) }
+
+    private func loadUsageLedger() {
+        usageEntries = LLMUsageLedger.load(from: usageLedgerURL)
+    }
+
+    func clearUsageLedger() {
+        usageEntries = []
+        try? FileManager.default.removeItem(at: usageLedgerURL)
+    }
+
+    func recordLLMUsage(
+        task: LLMTaskKind,
+        tier: LLMTier,
+        config: LLMConfig,
+        recordingID: UInt32? = nil,
+        usage: LLMTokenUsage
+    ) {
+        let entry = LLMUsageEntry(
+            task: task,
+            tier: tier,
+            model: config.model,
+            providerHost: config.providerHost,
+            builtInLocal: config.builtIn,
+            recordingID: recordingID,
+            usage: usage
+        )
+        usageEntries = LLMUsageLedger.append(entry, to: usageEntries)
+        let entries = usageEntries, ledgerURL = usageLedgerURL
+        Self.writeUsageLedgerAsync(entries, to: ledgerURL, on: saveQueue)
+        if let recordingID, usage.totalTokens > 0,
+           let i = recordings.firstIndex(where: { $0.id == recordingID }) {
+            recordings[i].llmTokens += usage.totalTokens
+            saveLibrary()   // 和库文件合并防抖写盘，不再每次分块/润色都同步重编码 4.5 MB JSON
+        }
+    }
 
     private func loadLibrary() {
         guard let data = try? Data(contentsOf: libraryURL),
@@ -1020,9 +1230,52 @@ final class BeanStore {
         recordings = list.sorted { ($0.date ?? .distantPast, $0.id) > ($1.date ?? .distantPast, $1.id) }
     }
 
+    /// 交给后台队列的值快照。Recording 是纯值类型、这里只读取，不跨线程共享可变状态。
+    private struct LibraryWriteSpec: @unchecked Sendable {
+        let recordings: [Recording]
+        let url: URL
+    }
+
+    /// 明确非隔离的写盘代码：DispatchWorkItem 的闭包若继承 MainActor 隔离，会在后台队列上
+    /// 触发 swift_task_checkIsolatedSwift 断言并崩溃。编码与原子写全部留在这条函数里。
+    nonisolated private static func writeLibrarySnapshot(_ spec: LibraryWriteSpec) {
+        let data = try? JSONEncoder().encode(spec.recordings)
+        try? data?.write(to: spec.url, options: .atomic)
+    }
+
+    /// 关键点：闭包必须在非隔离函数内部创建，才不会被推断成 MainActor 隔离。
+    nonisolated private static func makeLibraryWriteWork(_ spec: LibraryWriteSpec) -> DispatchWorkItem {
+        DispatchWorkItem { writeLibrarySnapshot(spec) }
+    }
+
+    nonisolated private static func writeLibrarySync(_ spec: LibraryWriteSpec, on queue: DispatchQueue) {
+        queue.sync { writeLibrarySnapshot(spec) }
+    }
+
+    nonisolated private static func writeUsageLedgerAsync(_ entries: [LLMUsageEntry], to url: URL, on queue: DispatchQueue) {
+        queue.async { try? LLMUsageLedger.save(entries, to: url) }
+    }
+
+    /// 300 ms 防抖、后台编码写盘。过渡上限：library.json 超过 20 MB 或单条字幕突破百条时，
+    /// 把 `Recording.segments` 拆到 `<dataRoot>/Transcripts/<id>.json` 按需加载；本次配合字幕句级合并
+    /// 已先把单条体量压缩 80%+，保持单文件零风险。
     func saveLibrary() {
-        let data = try? JSONEncoder().encode(recordings.filter(\.downloaded))
-        try? data?.write(to: libraryURL, options: .atomic)
+        guard startupUpgradeError == nil else { return }
+        let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
+        // 旧 work 取消后不会再执行，串行队列保证同一时刻只有一次写盘，无需跨线程读 generation。
+        saveWork?.cancel()
+        let work = Self.makeLibraryWriteWork(spec)
+        saveWork = work
+        saveQueue.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    /// App 退出前强制同步落盘，保证最后 300 ms 内的修改不丢。
+    func flushLibrarySync() {
+        guard startupUpgradeError == nil else { return }
+        saveWork?.cancel()
+        saveWork = nil
+        let spec = LibraryWriteSpec(recordings: recordings.filter(\.downloaded), url: libraryURL)
+        Self.writeLibrarySync(spec, on: saveQueue)
     }
 
     func rename(_ id: UInt32, to title: String) {
@@ -1038,8 +1291,18 @@ final class BeanStore {
         moveToTrash(id)
     }
 
+    func audioFileURL(for id: UInt32) -> URL? {
+        AudioStream.preferredAudioURL(ogg: oggURL(id), wav: wavURL(id))
+    }
+
     #if os(macOS)
-    func reveal(_ id: UInt32) { NSWorkspace.shared.activateFileViewerSelecting([oggURL(id)]) }
+    func reveal(_ id: UInt32) {
+        if let url = audioFileURL(for: id) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            toast("exclamationmark.triangle", String(localized: "找不到这条录音的音频文件"))
+        }
+    }
     #endif
 
     /// 连上录音豆时「叮」一声。手机上用一下轻震代替。
@@ -1055,7 +1318,9 @@ final class BeanStore {
 
     func togglePlay(_ id: UInt32) {
         if playingID == id, let player {
-            if player.isPlaying { player.pause(); isPlaying = false } else { player.play(); isPlaying = true; tick() }
+            if player.isPlaying {
+                player.pause(); isPlaying = false; spanPlayback.clear()   // 暂停后界面别再显示「停」
+            } else { player.play(); isPlaying = true; tick() }
             return
         }
         stop()
@@ -1073,19 +1338,19 @@ final class BeanStore {
     /// 单句循环的那一句：播到句尾跳回句首。loopCount 是第几遍（从 1 起）。
     var loopSpan: ClosedRange<TimeInterval>?
     var loopCount = 0
-    /// 「这句再听」：播到这里自己停。
-    @ObservationIgnored var stopAt: TimeInterval?
+    /// 就地听一段的记账：正在听哪一段（`activeSpan`，人物页据此切换「听 / 停」）、听到哪里停。
+    var spanPlayback = SpanPlayback()
+    var activeSpan: ClosedRange<TimeInterval>? { spanPlayback.activeSpan }
 
-    /// 播一句：loop 为真就一直循环这句，否则播完这句自己停（「这句再听」）。
+    /// 播一句：loop 为真就一直循环这句，否则播完这句自己停（「这句再听」）。两种都记进 `activeSpan`。
     func playSpan(_ id: UInt32, _ span: ClosedRange<TimeInterval>, loop: Bool) {
         // 先切到这条、跳到句首（切换录音会 stop()，把循环和停点清掉），再设循环 / 停点
         play(id, at: span.lowerBound)
-        // 最后一句的句尾就是音频结尾：留一点余量，不然 100ms 一次的检查容易错过、播放器先自己停了
         let duration = recordings.first { $0.id == id }?.duration ?? span.upperBound
-        let end = max(span.lowerBound + 0.3, min(span.upperBound, duration - 0.15))
+        spanPlayback.begin(span, loop: loop, duration: duration)
+        let end = spanPlayback.activeSpan?.upperBound ?? span.lowerBound
         loopSpan = loop ? span.lowerBound...end : nil
         loopCount = loop ? 1 : 0
-        stopAt = loop ? nil : end
     }
 
     func endLoop() { loopSpan = nil; loopCount = 0 }
@@ -1163,17 +1428,36 @@ final class BeanStore {
     func play(_ id: UInt32, at time: TimeInterval) {
         // 跳到循环那句外面去了：不再循环 / 不再到句尾停
         if let s = loopSpan, !s.contains(time) { endLoop() }
-        stopAt = nil          // 「这句再听」的停点只对那一次有效；playSpan 会在跳过去之后重新设
+        // 跳出了正在听的那一段：这段算听完，停点作废；还在这段里面就照旧到句尾停
+        spanPlayback.leaveIfOutside(at: time)
         if playingID != id { togglePlay(id) }
         seek(time)
         if !isPlaying { player?.play(); isPlaying = true; tick() }
     }
 
     func stop() {
-        loopSpan = nil; loopCount = 0; stopAt = nil
+        loopSpan = nil; loopCount = 0; spanPlayback.clear()
         ticker?.cancel(); player?.stop(); player = nil
-        playingID = nil; isPlaying = false; playhead = 0
+        playingID = nil; playingSampleFile = nil; isPlaying = false; playhead = 0
     }
+
+    #if os(macOS)
+    /// 播放受管声音样本（与主录音播放器互斥）。样本是 `People/Samples/` 下独立的 wav 文件。
+    func playSampleFile(_ name: String) {
+        // 同一段再点一次：暂停 / 接着放
+        if playingSampleFile == name, let player {
+            if player.isPlaying { player.pause(); isPlaying = false } else { player.play(); isPlaying = true; tick() }
+            return
+        }
+        let url = dataRoot.appendingPathComponent("People/Samples").appendingPathComponent(name)
+        stop()
+        guard let p = try? AVAudioPlayer(contentsOf: url) else { return }
+        p.enableRate = true; p.rate = playRate
+        player = p; playingID = nil; playingSampleFile = name; playhead = 0
+        p.play(); isPlaying = true
+        tick()
+    }
+    #endif
 
     private func tick() {
         ticker?.cancel()
@@ -1184,11 +1468,13 @@ final class BeanStore {
                 if let span = self.loopSpan, self.playhead >= span.upperBound - 0.05 {
                     player.currentTime = span.lowerBound; self.playhead = span.lowerBound; self.loopCount += 1
                 }
-                // 这句再听：播完这句停在句尾
-                if let end = self.stopAt, self.playhead >= end {
-                    player.pause(); self.isPlaying = false; self.stopAt = nil
+                // 这句再听 / 听一段：播到这段句尾自己停，「听 / 停」按钮切回「听」
+                if let end = self.spanPlayback.stopAt, self.playhead >= end {
+                    player.pause(); self.isPlaying = false; self.spanPlayback.clear()
                     return
                 }
+                // 拖进度条拖出了正在听的那一段
+                self.spanPlayback.leaveIfOutside(at: self.playhead)
                 if !player.isPlaying {
                     // 循环的是最后一句、播放器已经播到结尾自己停了：回句首接着循环
                     if self.isPlaying, let span = self.loopSpan {
@@ -1197,7 +1483,7 @@ final class BeanStore {
                         try? await Task.sleep(for: .milliseconds(100))
                         continue
                     }
-                    if self.isPlaying { self.isPlaying = false; self.playhead = 0 }  // 自然播完
+                    if self.isPlaying { self.isPlaying = false; self.playhead = 0; self.spanPlayback.clear() }  // 自然播完
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -1205,17 +1491,37 @@ final class BeanStore {
         }
     }
 
+    private static let logByteLimit = 5 * 1024 * 1024
     @ObservationIgnored private let logFile: FileHandle? = {
-        let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/BeanPod.log")
-        if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-        let handle = try? FileHandle(forWritingTo: url)
-        _ = try? handle?.seekToEnd()
-        return handle
+        let fm = FileManager.default
+        let directory = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs")
+        let url = directory.appendingPathComponent(BeanStore.demo ? "BeanPod-Demo.log" : "BeanPod.log")
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: url.path) { try Data().write(to: url, options: .withoutOverwriting) }
+            return try FileHandle(forWritingTo: url)
+        } catch {
+            NSLog("豆仓无法打开日志文件：%@", error.localizedDescription)
+            return nil
+        }
     }()
 
     func addLog(_ line: String) {
         let stamped = "\(Date.now.formatted(date: .omitted, time: .standard))  \(line)"
-        logFile?.write(Data((stamped + "\n").utf8))
+        if let logFile {
+            var entry = Data((stamped + "\n").utf8)
+            if entry.count > Self.logByteLimit { entry = Data("豆仓日志单行超过大小上限\n".utf8) }
+            do {
+                let size = try logFile.seekToEnd()
+                if size > UInt64(Self.logByteLimit - entry.count) {
+                    try logFile.truncate(atOffset: 0)
+                    try logFile.seek(toOffset: 0)
+                }
+                try logFile.write(contentsOf: entry)
+            } catch {
+                NSLog("豆仓无法写入日志文件：%@", error.localizedDescription)
+            }
+        }
         log.append(stamped)
         if log.count > 400 { log.removeFirst(log.count - 400) }
     }

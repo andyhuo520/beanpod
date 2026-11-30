@@ -7,13 +7,21 @@ import SwiftUI
 @main
 struct BeanPodMobileApp: App {
     @State private var store = BeanStore()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some SwiftUI.Scene {
         WindowGroup {
-            RootView()
-                .environment(store)
-                .tint(Theme.accent)
-                .preferredColorScheme(store.settings.appearance.scheme)
+            if let error = store.startupUpgradeError {
+                ContentUnavailableView("升级已暂停", systemImage: "externaldrive.badge.exclamationmark", description: Text(error))
+            } else {
+                RootView()
+                    .environment(store)
+                    .tint(Theme.accent)
+                    .preferredColorScheme(store.settings.appearance.scheme)
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .background { store.flushLibrarySync() }
+                    }
+            }
         }
     }
 }

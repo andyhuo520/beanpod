@@ -287,6 +287,56 @@ func reply(_ type: UInt8, _ id: UInt8, status: UInt8 = 1, _ payload: [UInt8] = [
     let cues = SubtitleParser.parse(vtt)
     #expect(cues.map(\.text) == ["大家好 今天聊复利", "A & B"])
     #expect(cues.map(\.start) == [1, 62.5])
+    #expect(cues.map(\.end) == [7.0, 64.0])   // 滚动合并后取最后一块的结束时间
+}
+
+@Test func englishPeriodsEndSentencesExceptCommonAbbreviations() {
+    func merged(_ pieces: [String]) -> [String] {
+        let cues = pieces.enumerated().map { SubtitleParser.Cue(start: Double($0.offset) * 2, text: $0.element, end: Double($0.offset) * 2 + 2) }
+        return SubtitleParser.coalesce(cues).map(\.text)
+    }
+    #expect(merged(["This is a cat.", "Next one"]) == ["This is a cat.", "Next one"])
+    // 缩写后的句点不断句，和下一块继续拼成同一句。
+    #expect(merged(["It happened in the U.S.", "last year"]) == ["It happened in the U.S. last year"])
+    #expect(merged(["Use e.g.", "an apple"]) == ["Use e.g. an apple"])
+    #expect(merged(["Ask Dr.", "Smith tomorrow"]) == ["Ask Dr. Smith tomorrow"])
+}
+
+@Test func coalescesShortSubtitleFragmentsIntoReadableSentences() {
+    // 模拟平台每 2 秒吐一帧的碎字幕：同一句话被切成多块，句号处才断句。
+    var vtt = "WEBVTT\n\n"
+    var fragments = [
+        "今天我们来聊聊", "复利这件事", "很多人以为", "它只是个数学公式，",
+        "但其实它更像", "一种思考方式。", "先看第一个例子。", "假设你每年存一万块，",
+        "连续存三十年。", "结果会怎么样呢？", ">> 换个角度说。", "时间才是最贵的成本。",
+    ]
+    for (i, text) in fragments.enumerated() {
+        let a = Double(i) * 2, b = a + 2
+        vtt += String(format: "%02d:00:%02d.000 --> %02d:00:%02d.000\n%@\n\n", 0, Int(a), 0, Int(b), text)
+    }
+    let cues = SubtitleParser.parse(vtt)
+    #expect(cues.count == fragments.count)
+    #expect(cues.allSatisfy { $0.end != nil })
+
+    let merged = SubtitleParser.coalesce(cues)
+    #expect(merged.count <= 6)   // 12 条 2 秒碎片收敛为几句完整句子
+    #expect(merged.first?.start == 0)
+    #expect(merged.first?.text.hasPrefix("今天我们来聊聊复利这件事") == true)
+    #expect(merged.first?.text.contains("很多人以为它只是个数学公式") == true)
+    #expect(merged.first?.text.contains("。") == true)
+    // 汉字之间不插空格；英文与数字相邻时补一个空格
+    #expect(!merged.contains { $0.text.contains("复利 这件事") })
+    #expect(SubtitleParser.coalesce([
+        .init(start: 0, text: "Look at", end: 1),
+        .init(start: 1, text: "this chart", end: 2),
+    ]).first?.text == "Look at this chart")
+    // 空档超过阈值、说话人前缀切换都单独成句
+    let spaced = SubtitleParser.coalesce([
+        .init(start: 0, text: "第一句没说完", end: 1),
+        .init(start: 5, text: "隔了四秒", end: 6),
+        .init(start: 6, text: ">> 新说话人", end: 7),
+    ])
+    #expect(spaced.map(\.text) == ["第一句没说完", "隔了四秒", ">> 新说话人"])
 }
 
 // MARK: - 得到录音卡（GetSeed）

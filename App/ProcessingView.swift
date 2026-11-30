@@ -83,18 +83,28 @@ struct ProcessingList: View {
 
     private func step(_ item: BeanStore.ETA, _ r: Recording?) -> String {
         switch item.stage {
+        case .diarizing(let f): return String(localized: "声纹分人 \(Int(f * 100))%")
         case .transcribing:
             let len = r.map { BeanStore.spokenSpan($0.duration, rough: true, approx: false) } ?? ""
-            return len.isEmpty ? String(localized: "把录音变成文字") : String(localized: "把录音变成文字 · \(len)的音频")
+            let base = len.isEmpty ? String(localized: "把录音变成文字") : String(localized: "把录音变成文字 · \(len)的音频")
+            return item.fraction == nil ? base + String(localized: "（等待模型）") : base
         case .analyzing: return String(localized: "整理纪要中 · 已用 \(BeanStore.spokenSpan(item.elapsed))")
+        case .polishing(let f): return String(localized: "AI 润色 \(Int(f * 100))%")
+        case .extractingPeople: return String(localized: "人物整理中")
         case .queued: return String(localized: "排队中")
         }
     }
 
     private func eta(_ item: BeanStore.ETA, position: Int) -> String {
         switch item.stage {
-        case .transcribing: return String(localized: "还要\(BeanStore.spokenSpan(item.remaining, rough: true))（含整理纪要）")
-        case .analyzing: return item.elapsed < store.analysisSeconds ? String(localized: "通常 \(BeanStore.spokenSpan(store.analysisSeconds, rough: true)) 左右") : String(localized: "快好了，比平时久一点")
+        case .diarizing: return String(localized: "还要\(BeanStore.spokenSpan(item.remaining, rough: true))（含后续处理）")
+        case .transcribing:
+            if item.fraction == nil { return item.waitingTooLong ? String(localized: "耗时比平时久，仍在等待模型返回") : String(localized: "等待模型返回…") }
+            return String(localized: "还要\(BeanStore.spokenSpan(item.remaining, rough: true))（含整理纪要）")
+        case .analyzing:
+            if item.waitingTooLong { return String(localized: "耗时比平时久，仍在等待模型返回") }
+            return item.elapsed < store.analysisSeconds ? String(localized: "通常 \(BeanStore.spokenSpan(store.analysisSeconds, rough: true)) 左右") : String(localized: "快好了，比平时久一点")
+        case .polishing, .extractingPeople: return item.waitingTooLong ? String(localized: "耗时比平时久，仍在等待模型返回") : String(localized: "马上就好")
         case .queued:
             return String(localized: "排在第 \(position + 1) 个 · 预计\(BeanStore.spokenSpan(item.startsIn ?? 0, rough: true))后开始")
         }
@@ -106,19 +116,30 @@ struct ProcessingList: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.warm200.opacity(0.8))
                 switch item.stage {
-                case .transcribing(let f):
+                case .diarizing(let f), .polishing(let f):
                     Capsule().fill(Theme.accent).frame(width: max(5, g.size.width * f))
-                case .analyzing:
-                    let w = g.size.width * 0.28
-                    let t = item.elapsed.truncatingRemainder(dividingBy: 2) / 2          // 每 2 秒走一个来回
-                    let x = (t < 0.5 ? t * 2 : (1 - t) * 2) * (g.size.width - w)
-                    Capsule().fill(LinearGradient(colors: [Theme.accent.opacity(0.15), Theme.accent, Theme.accent.opacity(0.15)], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: w).offset(x: x)
-                        .animation(.linear(duration: 1), value: x)
+                case .transcribing(let f), .analyzing(let f):
+                    if let f {
+                        Capsule().fill(Theme.accent).frame(width: max(5, g.size.width * f))
+                    } else {
+                        flowingBar(g, elapsed: item.elapsed)
+                    }
+                case .extractingPeople:
+                    flowingBar(g, elapsed: item.elapsed)
                 case .queued:
                     EmptyView()
                 }
             }
         }
+    }
+
+    @ViewBuilder private func flowingBar(_ g: GeometryProxy, elapsed: TimeInterval) -> some View {
+        let w = g.size.width * 0.28
+        let t = elapsed.truncatingRemainder(dividingBy: 2) / 2
+        let x = (t < 0.5 ? t * 2 : (1 - t) * 2) * (g.size.width - w)
+        Capsule().fill(LinearGradient(colors: [Theme.accent.opacity(0.15), Theme.accent, Theme.accent.opacity(0.15)],
+                                      startPoint: .leading, endPoint: .trailing))
+            .frame(width: w).offset(x: x)
+            .animation(.linear(duration: 1), value: x)
     }
 }

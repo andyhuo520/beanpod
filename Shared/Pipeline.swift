@@ -7,6 +7,12 @@ import UIKit
 import BeanKit
 import Foundation
 
+private nonisolated struct LLMWorkOutcome<T: Sendable>: Sendable {
+    var value: T
+    var usage: LLMTokenUsage
+    var config: LLMConfig
+}
+
 /// 录音下载之后的流水线：转写 → 判场景、出纪要。再加上知识库的检索、问答和导出。
 extension BeanStore {
     // MARK: 流水线
@@ -14,11 +20,23 @@ extension BeanStore {
     func refreshASRAvailability() {
         asrAvailable = QwenASR.locateServer(custom: settings.llamaServerPath) != nil && QwenASR.locateModel() != nil
         localLLMReady = QwenASR.locateServer(custom: settings.llamaServerPath) != nil && LocalLLM.modelURL != nil
+        #if os(macOS)
+        speakerModelsReady = SpeakerEngine.hasSegmentationModel() && SpeakerEngine.hasEmbeddingModel()
+        vadModelReady = FileManager.default.fileExists(atPath: SpeakerEngine.modelFile(SpeakerModels.sileroVAD.name).path)
+        #endif
     }
 
     /// 云端（或用户自己填的任何服务）的配置。
     var cloudConfig: LLMConfig? {
         settings.llmConfigured ? LLMConfig(baseURL: settings.llmBaseURL, model: settings.llmModel, key: settings.llmKey) : nil
+    }
+
+    var lightCloudConfig: LLMConfig? {
+        settings.lightCloudEndpoint.map { LLMConfig(baseURL: $0.baseURL, model: $0.model, key: $0.key) }
+    }
+
+    private var llmAnalysisMode: LLMAnalysisMode {
+        LLMAnalysisMode(rawValue: settings.analysisMode.rawValue) ?? .auto
     }
 
     /// 现在有没有能用的分析模型（云端配好了，或者本机模型下好了）。
@@ -30,33 +48,90 @@ extension BeanStore {
         }
     }
 
-    /// 按设置的先后顺序，挨个试能用的模型，直到有一个成功。
-    func withLLM<T: Sendable>(_ work: @Sendable (LLMConfig) async throws -> T) async throws -> T {
+    var lightAnalysisAvailable: Bool {
+        !LLMRouter.resolveCandidates(
+            tier: .light,
+            mode: llmAnalysisMode,
+            primary: settings.primaryCloudEndpoint,
+            light: settings.lightCloudEndpoint,
+            localReady: localLLMReady,
+            lightUseLocalFirst: settings.lightUseLocalFirst
+        ).isEmpty
+    }
+
+    /// 轻量档是否走云端 API（本机 -np 1 必须串行，云端才有界并发 3）。
+    private var lightAnalysisUsesCloud: Bool {
+        LLMRouter.resolveCandidates(
+            tier: .light, mode: llmAnalysisMode,
+            primary: settings.primaryCloudEndpoint, light: settings.lightCloudEndpoint,
+            localReady: localLLMReady, lightUseLocalFirst: settings.lightUseLocalFirst
+        ).first.map { candidate in
+            if case .cloud = candidate { return true }
+            return false
+        } ?? false
+    }
+
+    /// 按分级路由器给出的顺序依次尝试可用模型，直到有一次调用成功。
+    func withLLM<T: Sendable>(tier: LLMTier = .primary, _ work: @Sendable (LLMConfig) async throws -> T) async throws -> T {
+        let candidates = LLMRouter.resolveCandidates(
+            tier: tier,
+            mode: llmAnalysisMode,
+            primary: settings.primaryCloudEndpoint,
+            light: settings.lightCloudEndpoint,
+            localReady: localLLMReady,
+            lightUseLocalFirst: settings.lightUseLocalFirst
+        )
         var lastError: Error = AnalyzerError.notConfigured
-        if settings.analysisMode != .local, let cloud = cloudConfig {
-            do { return try await work(cloud) } catch {
-                lastError = error
-                addLog("云端分析模型失败：\(error.localizedDescription)")
-            }
-        }
-        if settings.analysisMode != .cloud, localLLMReady {
-            do {
-                let local = try await LocalLLM.shared.ensureRunning(serverPath: settings.llamaServerPath)
-                return try await work(local)
-            } catch {
-                lastError = error
-                addLog("本机分析模型失败：\(error.localizedDescription)")
+        for candidate in candidates {
+            switch candidate {
+            case .cloud(let endpoint):
+                let config = LLMConfig(baseURL: endpoint.baseURL, model: endpoint.model, key: endpoint.key)
+                do { return try await work(config) } catch {
+                    lastError = error
+                    addLog("云端分析模型失败（\(endpoint.model)）：\(error.localizedDescription)")
+                }
+            case .builtInLocal:
+                do {
+                    let local = try await LocalLLM.shared.ensureRunning(serverPath: settings.llamaServerPath)
+                    return try await work(local)
+                } catch {
+                    lastError = error
+                    addLog("本机分析模型失败：\(error.localizedDescription)")
+                }
             }
         }
         throw lastError
     }
 
+    func withLLM<T: Sendable>(
+        task: LLMTaskKind,
+        tier: LLMTier? = nil,
+        recordingID: UInt32? = nil,
+        _ work: @Sendable (LLMConfig) async throws -> (T, LLMTokenUsage)
+    ) async throws -> T {
+        let resolvedTier = tier ?? task.defaultTier
+        let outcome = try await withLLM(tier: resolvedTier) { config in
+            let (value, usage) = try await work(config)
+            return LLMWorkOutcome(value: value, usage: usage, config: config)
+        }
+        recordLLMUsage(
+            task: task,
+            tier: resolvedTier,
+            config: outcome.config,
+            recordingID: recordingID,
+            usage: outcome.usage
+        )
+        return outcome.value
+    }
+
     /// 转写并整理一条录音。已有文字稿时只重新整理。
-    func process(_ id: UInt32, retranscribe: Bool = false, cloud: Bool = false) {
-        guard recordings.contains(where: { $0.id == id && $0.downloaded }), stages[id] == nil else { return }
+    func process(_ id: UInt32, retranscribe: Bool = false, cloud: Bool = false, style: String? = nil) {
+        guard recordings.contains(where: { $0.id == id && $0.downloaded }),
+              ProcessingGate.canStart(stageActive: stages[id] != nil, polishing: polishing.contains(id)) else { return }
         // 重新转写：旧文字稿先留着，新的转出来了再换；转失败了旧的还在
         if retranscribe { retranscribing.insert(id) }
         if cloud { viaCloud.insert(id) }
+        if let style { pendingNoteStyles[id] = style }
         stages[id] = .queued
         workQueue.append(id)
         guard worker == nil else { return }
@@ -82,6 +157,13 @@ extension BeanStore {
                 if self.workQueue.isEmpty { self.worker = nil; return }
             }
         }
+    }
+
+    /// 为单条录音切换笔记风格并重新整理；风格写入 noteStyle，下次打开沿用。
+    func reanalyze(_ id: UInt32, style: String) {
+        guard let i = index(id), recordings[i].transcript != nil, stages[id] == nil else { return }
+        // 风格不在这里写库：等本次纪要真正成功后由 runBody 一并提交。
+        process(id, style: style)
     }
 
     /// 豆仓现在是不是在前台。
@@ -132,39 +214,142 @@ extension BeanStore {
 
     private func index(_ id: UInt32) -> Int? { recordings.firstIndex { $0.id == id } }
 
+    /// 双轨笔记风格：外部素材与个人录音分开，用户为单条选的风格优先于全局默认。
+    private func noteParams(for rec: Recording, pending: String? = nil) -> (isMaterial: Bool, personal: AppSettings.PersonalNoteStyle,
+                                                                            material: AppSettings.MaterialNoteStyle,
+                                                                            todoMode: AppSettings.TodoExtractMode, custom: String?) {
+        let resolved = NoteStyleResolver.resolve(existing: rec.noteStyle, pending: pending, isMaterial: rec.isMaterial,
+                                                 defaultMaterial: settings.materialNoteStyle.rawValue,
+                                                 defaultPersonal: settings.personalNoteStyle.rawValue)
+        if rec.isMaterial {
+            let style = AppSettings.MaterialNoteStyle(rawValue: resolved) ?? settings.materialNoteStyle
+            return (true, settings.personalNoteStyle, style, settings.todoExtractMode,
+                    style == .custom ? settings.customMaterialPrompt : nil)
+        }
+        let style = AppSettings.PersonalNoteStyle(rawValue: resolved) ?? settings.personalNoteStyle
+        return (false, style, settings.materialNoteStyle, settings.todoExtractMode,
+                style == .custom ? settings.customPersonalPrompt : nil)
+    }
+
+    /// 文字稿里出现过几位说话人（没分过人就是 0）。
+    nonisolated static func localSpeakerCount(_ segments: [Segment]) -> Int {
+        Set(segments.compactMap(\.speaker)).count
+    }
+
+    /// 跑完一条录音后统一收尾：场景已定，新声音该建卡的建卡，再把人物身份投影回录音库。
+    /// 放在这里而不是各分支里，是为了整理失败、场景拦截建卡这些提前返回的情况也不会漏掉投影。
     private func run(_ id: UInt32) async {
+        await runBody(id)
+        // 本次没成功落定风格就丢弃待提交值，下一次仍可用同一风格重试。
+        pendingNoteStyles.removeValue(forKey: id)
+        guard recordings.contains(where: { $0.id == id }) else { return }
+        #if os(macOS)
+        finalizeStrangerCards(id)
+        syncPeopleToLibrary([id])
+        // 人物摘要排在润色之后、同一个串行队列里跑：模型还开着，不会被队列收尾时的 stop 打断
+        let attributed = (try? peopleDB?.listUtterances(recordingID: id))?.contains { $0.personID != nil } ?? false
+        if attributed, localLLMReady, LocalLLM.modelURL != nil {
+            stages[id] = .extractingPeople
+            await runPeopleInsights(id)
+        }
+        #else
+        syncPeopleToLibrary([id])
+        #endif
+    }
+
+    private func runBody(_ id: UInt32) async {
         guard let rec = recordings.first(where: { $0.id == id }) else { return }
+        // 这次进来前就已经有文字稿、也不是来重转写的：属于「升级前转写好的存量录音」
+        let alreadyTranscribed = !(rec.transcript ?? "").isEmpty && !retranscribing.contains(id)
 
         // 1. 转写
         if (rec.transcript ?? "").isEmpty || retranscribing.contains(id) {
-            stages[id] = .transcribing(0)
+            // 上一条录音的人物抽取/分析可能把 LocalLLM 留在内存里：进 QwenASR 或声纹分人前必须先停，
+            // 否则两个 llama-server 并存，实测内存冲到 3.9 GB。
+            await LocalLLM.shared.stop()
             do {
                 let segments: [Segment], engine: String
+                var bySpeaker = false      // 这次转写是不是已经按说话人切的（路径 A）
                 refreshASRAvailability()
-                if settings.engine == .cloud || viaCloud.contains(id), let asr = settings.asrConfig {
+                let preferred: ASRPreferredEngine = switch settings.engine {
+                case .qwen: .qwen
+                case .apple: .apple
+                case .cloud: .cloud
+                }
+                let decision = ASRRoutePolicy.resolve(
+                    preferred: preferred,
+                    forceCloud: viaCloud.contains(id),
+                    hasCloudConfig: settings.asrConfig != nil,
+                    hasQwenServer: QwenASR.locateServer(custom: settings.llamaServerPath) != nil,
+                    hasQwenModel: QwenASR.locateModel() != nil,
+                    retranscribing: retranscribing.contains(id)
+                )
+                let reportTranscription: @Sendable (Double) -> Void = { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        guard let self, case .transcribing(let previous)? = self.stages[id] else { return }
+                        self.stages[id] = .transcribing(ProgressGate.apply(fraction, after: previous))
+                    }
+                }
+                switch decision {
+                case .cloud:
+                    guard let asr = settings.asrConfig else { return }
+                    stages[id] = .transcribing(nil)
                     // 云端转写：录音会发给用户自己填的那家服务商
-                    segments = try await CloudASR.transcribe(wavURL(id), config: asr, language: settings.language) { fraction in
-                        Task { @MainActor [weak self] in
-                            if case .transcribing = self?.stages[id] { self?.stages[id] = .transcribing(fraction) }
-                        }
-                    }
+                    segments = try await CloudASR.transcribe(wavURL(id), config: asr, language: settings.language,
+                                                             progress: reportTranscription)
                     engine = "云端 · \(asr.model)"
-                } else if settings.engine == .qwen, asrAvailable {
-                    segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath) { fraction in
-                        Task { @MainActor [weak self] in
-                            if case .transcribing = self?.stages[id] { self?.stages[id] = .transcribing(fraction) }
-                        }
+                case .qwen:
+                    #if os(macOS)
+                    // 路径 A：先分人再按说话人边界切块转写。
+                    if rec.eligibleForAutoSpeaker, speakerPipelineReady {
+                        segments = try await transcribeWithSpeakers(id)
+                        engine = QwenASR.displayName + " · 声纹分人"
+                        bySpeaker = true
+                    } else {
+                        stages[id] = .transcribing(nil)
+                        segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath,
+                                                                       progress: reportTranscription)
+                        engine = QwenASR.displayName
                     }
+                    #else
+                    stages[id] = .transcribing(nil)
+                    segments = try await QwenASR.shared.transcribe(wavURL(id), serverPath: settings.llamaServerPath,
+                                                                   progress: reportTranscription)
                     engine = QwenASR.displayName
-                } else {
+                    #endif
+                case .apple:
+                    // 系统识别不报逐段进度：显示等待态，不虚标 0%。
+                    stages[id] = .transcribing(nil)
                     let text = try await Transcriber.transcribe(wavURL(id), language: settings.language)
                     segments = text.isEmpty ? [] : [Segment(start: 0, text: text)]
                     engine = "系统语音识别"
+                case .appleDegraded(let reason):
+                    stages[id] = .transcribing(nil)
+                    let text = try await Transcriber.transcribe(wavURL(id), language: settings.language)
+                    segments = text.isEmpty ? [] : [Segment(start: 0, text: text)]
+                    engine = "系统语音识别（降级）"
+                    addLog("转写降级为系统语音识别：\(reason)")
+                    problem = Problem(
+                        title: String(localized: "已临时降级为系统语音识别"),
+                        detail: String(localized: "\(reason)，本次转写没有逐句时间戳。可以在设置里补齐 Qwen3‑ASR 后，在这条录音上点「重新转写」。"),
+                        action: .settings
+                    )
+                case .blocked(let title, let detail):
+                    problem = Problem(title: title, detail: detail, action: .settings)
+                    addLog("转写中止：\(title)（\(detail)）")
+                    return
                 }
+                stages[id] = .transcribing(1)
                 guard let i = index(id) else { return }
-                recordings[i].segments = segments.map { Segment(start: $0.start, text: applyVocabulary($0.text)) }
+                var fresh = segments.map { Segment(start: $0.start, text: applyVocabulary($0.text), speaker: $0.speaker, end: $0.end) }
+                #if os(macOS)
+                // 路径 B：文字稿不是按说话人切的（云端转写、系统识别），本地有 WAV 就分人后按时间对齐
+                if !bySpeaker { await alignTranscriptWithSpeakers(id, segments: &fresh) }
+                #endif
+                recordings[i].segments = fresh
                 recordings[i].transcript = recordings[i].segments.map(\.text).joined(separator: "\n")
                 recordings[i].transcribedBy = engine
+                syncLocalSpeakers(id, from: fresh)
                 saveLibrary()
             } catch {
                 let kept = !(rec.transcript ?? "").isEmpty
@@ -175,12 +360,22 @@ extension BeanStore {
             }
         }
 
+        #if os(macOS)
+        // 升级前转写好的存量录音没走过声纹：本地有 WAV、这次该认人、人物库里还没有它的发言记录，补一次分人对齐
+        if alreadyTranscribed, !rec.segments.isEmpty, speakerPathApplies(rec),
+           ((try? peopleDB?.listUtterances(recordingID: id)) ?? []).isEmpty {
+            await LocalLLM.shared.stop()
+            await backfillSpeakers(id)
+        }
+        #endif
+
         // 2. 整理
         guard let i = index(id), let spoken = recordings[i].transcript else { return }
+        let recSegments = recordings[i].segments   // 带真实起止时间，整理时保留 [MM:SS] 定位依据
         // 录音时标过重点的句子，单独告诉分析模型：这些是说话人自己认为要紧的
         let flagged = Self.markedSentences(recordings[i])
-        let transcript = flagged.isEmpty ? spoken
-            : spoken + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n" + flagged.map { "- " + $0 }.joined(separator: "\n")
+        // 正文仍用原话逐句（带时间戳）；重点句作为独立补充块加在整理材料末尾，不混进文字稿。
+        let transcript = spoken
         guard transcript.count >= 8 else {
             recordings[i].summary = String(localized: "这条录音里没有识别到说话内容。")
             recordings[i].scene = recordings[i].scene ?? .other
@@ -188,24 +383,66 @@ extension BeanStore {
             saveLibrary()
             return
         }
-        stages[id] = .analyzing
+        // 短文整理没有分块进度，先显示等待态；长文分块回调会把百分比填进来。
+        stages[id] = .analyzing(nil)
         let fixed = recordings[i].sceneLocked ? recordings[i].scene : nil
         var result: Analysis
         refreshASRAvailability()
         if analysisAvailable {
-            // 转写模型和分析模型不同时占内存
+            // 转写模型、声纹引擎和分析模型不同时占内存
             await QwenASR.shared.stop()
+            #if os(macOS)
+            await SpeakerEngine.shared.reset()
+            #endif
             let profession = settings.profession, duration = rec.duration
+            // 本次请求的待提交风格优先；失败后 pending 保留，重试仍用同一模板。
+            let params = noteParams(for: rec, pending: pendingNoteStyles[id])
             do {
-                result = try await withLLM { config in
-                    try await Analyzer.analyze(transcript: transcript, duration: duration, profession: profession, fixedScene: fixed, config: config)
+                let prepared = try await Analyzer.prepareAnalysisMaterial(
+                    transcript: transcript,
+                    segments: recSegments,
+                    cloud: lightAnalysisUsesCloud,
+                    summarizeWith: { chunkIndex, chunk in
+                        try await self.withLLM(task: .analyzeChunk, tier: .light, recordingID: id) { config in
+                            let res = try await Analyzer.summarizeChunk(index: chunkIndex, chunk: chunk, config: config,
+                                                                        isMaterial: params.isMaterial, todoMode: params.todoMode)
+                            return (res.content, res.usage)
+                        }
+                    },
+                    onProgress: { [weak self] done in
+                        let next = 0.10 + 0.70 * done
+                        Task { @MainActor [weak self] in
+                            guard let self, case .analyzing(let old)? = self.stages[id] else { return }
+                            self.stages[id] = .analyzing(ProgressGate.apply(next, after: old))
+                        }
+                    })
+                let material = flagged.isEmpty ? prepared : prepared
+                    + "\n\n【录音时用户特意标记为重点的句子，整理纪要时务必保留并优先体现】\n"
+                    + flagged.map { "- " + $0 }.joined(separator: "\n")
+                stages[id] = .analyzing(0.85)   // 分块摘要完成，进入终稿合成
+                result = try await withLLM(task: .analyzeFinal, tier: .primary, recordingID: id) { config in
+                    let res = try await Analyzer.synthesizeDetailed(
+                        material: material,
+                        duration: duration,
+                        profession: profession,
+                        fixedScene: fixed,
+                        config: config,
+                        isMaterial: params.isMaterial,
+                        personalStyle: params.personal,
+                        materialStyle: params.material,
+                        todoMode: params.todoMode,
+                        customPrompt: params.custom
+                    )
+                    return (res.analysis, res.usage)
                 }
             } catch {
                 problem = Problem(title: String(localized: "「\(rec.displayTitle)」没出完整纪要"), detail: String(localized: "分析模型这次没接通，先按关键词粗略分了类。\n原因：\(error.localizedDescription)\n检查一下设置里的分析模型，然后在这条录音上点「重新整理纪要」。"), action: .settings)
-                result = Analyzer.fallback(transcript: spoken, duration: rec.duration, fixedScene: fixed)
+                result = Analyzer.fallback(transcript: spoken, duration: rec.duration, fixedScene: fixed,
+                                         localSpeakers: Self.localSpeakerCount(recordings[i].segments))
             }
         } else {
-            result = Analyzer.fallback(transcript: spoken, duration: rec.duration, fixedScene: fixed)
+            result = Analyzer.fallback(transcript: spoken, duration: rec.duration, fixedScene: fixed,
+                                     localSpeakers: Self.localSpeakerCount(recordings[i].segments))
         }
         guard let j = index(id) else { return }
         // 已经有模型出的纪要，这次模型没接通只能按关键词粗分：别用粗分把好的纪要、待办盖掉
@@ -220,27 +457,139 @@ extension BeanStore {
         if !recordings[j].titleEdited, !result.title.isEmpty { recordings[j].title = result.title }
         recordings[j].summary = result.summary
         recordings[j].sections = result.sections
-        // 重新整理时保留已经勾掉的待办
-        let done = Set(recordings[j].todos.filter(\.done).map(\.text))
-        recordings[j].todos = result.todos.map { Todo(text: $0, done: done.contains($0)) }
+        // 直接保留旧待办对象（UUID、勾选状态、同名重复项都不动）；关闭待办抽取也不清空存量。
+        recordings[j].todos = TodoMerge.keepingLegacy(recordings[j].todos, appending: result.todos)
         if !recordings[j].tagsEdited { recordings[j].tags = result.tags }   // 自己改过的标签不覆盖
         recordings[j].people = result.people
         recordings[j].analyzedBy = result.source
+        // 风格只随成功的模型纪要一起落定；粗分类兜底不提交风格。
+        if result.source != "关键词规则", let style = pendingNoteStyles.removeValue(forKey: id) {
+            recordings[j].noteStyle = style
+        }
         saveLibrary()
 
-        // 3. 润色：每句出一个去掉语气词、理顺了的版本，原文照旧留着
+        // 3. 润色：按设置决定用规则去语气词、AI 逐句润色，或跳过；原文照旧留着
         let raw = recordings[j].segments
         guard !raw.isEmpty, raw.contains(where: { $0.clean == nil }) else { return }
-        guard result.source != "关键词规则" else {
-            // 没有分析模型时，至少用规则把语气词去掉
-            for n in recordings[j].segments.indices { recordings[j].segments[n].clean = stripFillers(recordings[j].segments[n].text) }
+        switch settings.polishMode {
+        case .off:
+            break
+        case .rules:
+            for n in recordings[j].segments.indices where recordings[j].segments[n].clean == nil {
+                recordings[j].segments[n].clean = stripFillers(recordings[j].segments[n].text)
+            }
             saveLibrary()
+        case .llm:
+            guard result.source != "关键词规则" else {
+                // 没有分析模型时，至少用规则把语气词去掉
+                for n in recordings[j].segments.indices where recordings[j].segments[n].clean == nil {
+                    recordings[j].segments[n].clean = stripFillers(recordings[j].segments[n].text)
+                }
+                saveLibrary()
+                return
+            }
+            let lines = raw.map(\.text)
+            do {
+                let cleaned = try await polishSegmentsWithLLM(lines, recordingID: id)
+                guard let k = index(id), recordings[k].segments.map(\.text) == lines else { return }
+                for n in cleaned.indices where !cleaned[n].isEmpty && recordings[k].segments[n].clean == nil {
+                    recordings[k].segments[n].clean = applyVocabulary(cleaned[n])
+                }
+                saveLibrary()
+            } catch is CancellationError {
+                return
+            } catch {
+                showPolishFailure(id, error)
+            }
+        }
+    }
+
+    private func showPolishFailure(_ id: UInt32, _ error: Error) {
+        problem = Problem(title: String(localized: "没能润色文字稿"),
+                          detail: error.localizedDescription, action: .polish(id))
+    }
+
+    private func polishSegmentsWithLLM(_ lines: [String], recordingID: UInt32) async throws -> [String] {
+        let cloud = lightAnalysisUsesCloud
+        let batches = Analyzer.polishBatches(lines, size: cloud ? 30 : 12)
+        stages[recordingID] = .polishing(0)
+        guard cloud else {
+            var out: [String] = []
+            var completedBatches = 0
+            for batch in batches {
+                let cleaned = try await withLLM(task: .polish, tier: .light, recordingID: recordingID) { config in
+                    try await Analyzer.polishBatch(batch, config: config)
+                }
+                out += cleaned
+                completedBatches += 1
+                // 只在批次成功返回后推进，失败不报进度。
+                stages[recordingID] = .polishing(StageProgress.fraction(completed: completedBatches, total: batches.count))
+            }
+            return out
+        }
+        // 云端 API：最多 3 批并发，按索引回填保证句子顺序与批次严格对应。
+        var results = [[String]](repeating: [], count: batches.count)
+        try await withThrowingTaskGroup(of: (Int, [String], LLMTokenUsage, LLMConfig).self) { group in
+            func submit(_ index: Int, _ batch: [Analyzer.PolishLine]) {
+                group.addTask { [weak self] in
+                    guard let self else { throw AnalyzerError.notConfigured }
+                    let outcome: ([String], LLMTokenUsage, LLMConfig) = try await self.withLLM(tier: .light) { config in
+                        let res = try await Analyzer.polishBatch(batch, config: config)
+                        return (res.lines, res.usage, config)
+                    }
+                    return (index, outcome.0, outcome.1, outcome.2)
+                }
+            }
+            var iterator = batches.enumerated().makeIterator()
+            for _ in 0..<min(3, batches.count) {
+                guard let (i, batch) = iterator.next() else { break }
+                submit(i, batch)
+            }
+            var completedBatches = 0
+            for try await (index, cleaned, usage, config) in group {
+                results[index] = cleaned
+                // index 只负责回填原顺序；进度按实际成功返回的批次数前进。
+                completedBatches += 1
+                stages[recordingID] = .polishing(StageProgress.fraction(completed: completedBatches, total: batches.count))
+                recordLLMUsage(task: .polish, tier: .light, config: config, recordingID: recordingID, usage: usage)
+                if let (i, batch) = iterator.next() { submit(i, batch) }
+            }
+        }
+        return results.flatMap { $0 }
+    }
+
+    /// 手动对单条录音做一次 AI 逐句润色（走轻量模型层级，仅写入 `segment.clean`，保留原文）。
+    func polishRecording(_ id: UInt32) {
+        guard let rec = recordings.first(where: { $0.id == id }),
+              !rec.segments.isEmpty,
+              ProcessingGate.canStart(stageActive: stages[id] != nil, polishing: polishing.contains(id)) else { return }
+        refreshASRAvailability()
+        guard lightAnalysisAvailable else {
+            problem = Problem(
+                title: String(localized: "还没设置分析模型"),
+                detail: String(localized: "先在设置里配置好分析模型，或者下好本机模型，再点「用 AI 润色文字稿」。"),
+                action: .settings
+            )
             return
         }
-        if let cleaned = try? await withLLM({ config in try await Analyzer.polish(raw.map(\.text), config: config) }),
-           let k = index(id), recordings[k].segments.count == cleaned.count {
-            for n in cleaned.indices where !cleaned[n].isEmpty { recordings[k].segments[n].clean = applyVocabulary(cleaned[n]) }
-            saveLibrary()
+        polishing.insert(id)
+        stages[id] = .polishing(0)
+        let lines = rec.segments.map(\.text)
+        Task {
+            defer { polishing.remove(id); stages[id] = nil }
+            do {
+                await QwenASR.shared.stop()
+                let cleaned = try await polishSegmentsWithLLM(lines, recordingID: id)
+                guard let k = index(id), recordings[k].segments.map(\.text) == lines else { return }
+                for n in cleaned.indices where !cleaned[n].isEmpty {
+                    recordings[k].segments[n].clean = applyVocabulary(cleaned[n])
+                }
+                saveLibrary()
+                toast("wand.and.stars", String(localized: "文字稿润色好了"))
+            } catch {
+                showPolishFailure(id, error)
+            }
+            if worker == nil { await LocalLLM.shared.stop() }
         }
     }
 
@@ -324,7 +673,22 @@ extension BeanStore {
     func renameSpeaker(_ id: UInt32, _ speaker: Int, to name: String) {
         guard let i = index(id), recordings[i].speakers.indices.contains(speaker) else { return }
         let n = name.trimmingCharacters(in: .whitespaces)
-        if !n.isEmpty { recordings[i].speakers[speaker] = n; saveLibrary() }
+        guard !n.isEmpty else { return }
+        // 有权威人物归属时写回人物库，否则下次同步会把名字覆盖回「未记名」。
+        if let pid = try? peopleDB?.personID(recordingID: id, localSpeaker: speaker),
+           let p = people.first(where: { $0.id == pid }) {
+            switch PersonInteractionRules.renameAction(status: p.status, isMe: p.isMe, hasPerson: true) {
+            case .myVoiceHint:
+                toast("person.fill", String(localized: "我的声音在人物页管理"))
+                return
+            case .writePerson:
+                if p.status == .pending { namePendingPerson(id: pid, name: n) }
+                else { renamePerson(id: pid, to: n) }
+            case .localOnly: break
+            }
+        }
+        recordings[i].speakers[speaker] = n
+        saveLibrary()
     }
 
     // MARK: 手动修改
@@ -447,6 +811,60 @@ extension BeanStore {
         return hits
     }
 
+    func loadDigests() {
+        digests = DailyDigest.loadAll(in: dataRoot)
+    }
+
+    /// 汇总当日已分析的非素材个人录音，生成独立存储的「今日数字人生复盘」。
+    func generateDailyDigest(for date: Date = .now) async {
+        let dayKey = DailyDigest.key(for: date)
+        guard analysisAvailable, generatingDigestDay == nil else { return }
+        let cal = Calendar.current
+        let todays = recordings.filter { r in
+            guard let d = r.date, cal.isDate(d, inSameDayAs: date), r.isAnalyzed, !r.isMaterial, !r.isDictation else { return false }
+            return (r.summary ?? "").count > 4
+        }.sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }
+        guard !todays.isEmpty else {
+            problem = Problem(title: String(localized: "今天还没有可复盘的录音"),
+                              detail: String(localized: "先整理一条今天录的、非素材的录音，再来生成今日复盘。"))
+            return
+        }
+        generatingDigestDay = dayKey
+        defer { generatingDigestDay = nil }
+        let material = todays.map { r in
+            let facts = r.sections.filter { $0.kind == .fact }.flatMap(\.items).joined(separator: "；")
+            let reflections = r.sections.filter { $0.kind == .reflection || $0.kind == .advice }.flatMap(\.items).joined(separator: "；")
+            return "《\(r.displayTitle)》\n事实：\(r.summary ?? "")\(facts.isEmpty ? "" : "；\(facts)")\nAI 视角：\(reflections)"
+        }.joined(separator: "\n\n")
+        let ids = todays.map(\.id)
+        do {
+            let outcome: (String, LLMTokenUsage, LLMConfig) = try await withLLM(tier: .primary) { config in
+                let system = """
+                你是克制的私人复盘顾问。只基于下面今天自己的录音记录，用简体中文输出一个 JSON 对象：
+                今日一句话总结、关键事件脉络、有效决策与认知沉淀、跨对话观察到的模式与盲区建议、明日改善聚焦。
+                信息不足就留空数组，不要编造，不说教。事实与 AI 观察分开写。
+                {"headline":"一句话总结","timeline":[],"highlights":[],"blindSpotsAndAdvice":[],"focusTomorrow":[]}
+                """
+                let res = try await Analyzer.chatDetailed(config, system: system, user: material, json: true)
+                return (res.content, res.usage, config)
+            }
+            let digest = try DailyDigest.parse(outcome.0, dayKey: dayKey, recordingIDs: ids,
+                                               source: outcome.2.model, tokens: outcome.1.totalTokens)
+            // 先落盘成功，再更新内存卡片并提示；写失败时旧复盘保持可读、卡片不变。
+            guard DailyDigest.save(digest, in: dataRoot) else {
+                problem = Problem(title: String(localized: "今日复盘没能保存"),
+                                  detail: String(localized: "原来的复盘还在。检查磁盘空间后再试一次。"), action: .settings)
+                return
+            }
+            digests[dayKey] = digest
+            recordLLMUsage(task: .analyzeFinal, tier: .primary, config: outcome.2, recordingID: nil, usage: outcome.1)
+            addLog("今日数字人生复盘已生成：\(dayKey)")
+            toast("sparkles", String(localized: "今日复盘生成好了"))
+        } catch {
+            problem = Problem(title: String(localized: "今日复盘没生成"), detail: error.localizedDescription, action: .settings)
+        }
+    }
+
     /// 问知识库：先按问题里的字词把相关的录音挑出来，再让分析模型只根据这些材料回答。
     func ask(_ question: String) {
         guard analysisAvailable, !asking else { return }
@@ -473,11 +891,22 @@ extension BeanStore {
                     r.todos.isEmpty ? "" : "待办：" + r.todos.map { ($0.done ? "（已完成）" : "（未完成）") + $0.text }.joined(separator: "；"),
                     String((r.transcript ?? "").prefix(1500))].joined(separator: "\n"))
         }
+        // 今日/近期复盘也作为独立材料进入问答上下文，和 NoteSection 的事实/AI 视角一起被检索。
+        let digestContext = digests.values.sorted { $0.dayKey > $1.dayKey }.prefix(3).map { d in
+            (title: String(localized: "每日复盘") + " \(d.dayKey)",
+             text: "\(d.headline)\n脉络：\(d.timeline.joined(separator: "；"))\n盲区：\(d.blindSpotsAndAdvice.joined(separator: "；"))")
+        }
+        let combined = context + digestContext
         answerSources = picked.map(\.id)
         Task {
             defer { asking = false }
-            do { answer = try await withLLM { config in try await Analyzer.answer(question: q, context: context, config: config) } }
-            catch { answer = nil; notice = error.localizedDescription }
+            let targetID = picked.count == 1 ? picked[0].id : nil
+            do {
+                answer = try await withLLM(task: .ask, tier: .primary, recordingID: targetID) { config in
+                    let res = try await Analyzer.answerDetailed(question: q, context: combined, config: config)
+                    return (res.content, res.usage)
+                }
+            } catch { answer = nil; notice = error.localizedDescription }
             if worker == nil { await LocalLLM.shared.stop() }
         }
     }
@@ -498,8 +927,19 @@ extension BeanStore {
         if !r.tags.isEmpty { md += "tags: [\(r.tags.joined(separator: ", "))]\n" }
         if !r.people.isEmpty { md += "people: [\(r.people.joined(separator: ", "))]\n" }
         md += "---\n\n# \(r.displayTitle)\n\n"
-        if let s = r.summary { md += "\(s)\n\n" }
-        for sec in r.sections { md += "## \(sec.heading)\n\n" + sec.items.map { "- \($0)" }.joined(separator: "\n") + "\n\n" }
+        if let s = r.summary {
+            md += "## \(r.isMaterial ? String(localized: "核心观点") : String(localized: "核心脉络"))\n\n\(s)\n\n"
+        }
+        func write(_ title: String, _ kind: NoteSection.Kind) {
+            let sections = r.sections.filter { $0.kind == kind }
+            guard !sections.isEmpty else { return }
+            md += "## \(title)\n\n"
+            for sec in sections { md += "### \(sec.heading)\n\n" + sec.items.map { "- \($0)" }.joined(separator: "\n") + "\n\n" }
+        }
+        write(String(localized: "事实与要点"), .fact)
+        write(String(localized: "原话金句"), .quote)
+        write(String(localized: "复盘与 AI 视角"), .reflection)
+        write(String(localized: "复盘与 AI 视角 · 改善建议"), .advice)
         if !r.todos.isEmpty { md += "## " + String(localized: "待办") + "\n\n" + r.todos.map { "- [\($0.done ? "x" : " ")] \($0.text)" }.joined(separator: "\n") + "\n\n" }
         if !r.segments.isEmpty {
             md += "## " + String(localized: "文字稿") + "\n\n" + r.segments.map { "**\(clock($0.start))** \($0.text)" }.joined(separator: "\n\n") + "\n"
@@ -698,9 +1138,11 @@ extension BeanStore {
 
     /// 这一段里有没有人说话。安静的房间也有底噪，模型在纯底噪上会凭空编出「啊」「嗯」。
     /// 判断方法：最响的那部分要明显比最安静的那部分响，而且绝对音量够大。
-    nonisolated static func hasSpeech(_ samples: [Float]) -> Bool {
+    nonisolated static func hasSpeech(_ samples: [Float], profile: RecordingAudioProfile? = nil) -> Bool {
         let frame = 320, count = samples.count / frame
         guard count >= 10 else { return false }
+        // 有全篇参考电平时用它判断；短片段仍用下面的能量比例，避免误杀单字回答。
+        if samples.count >= 16_000, !SpeechQuality.passes(samples, gate: .asr, profile: profile) { return false }
         var energy = [Float](repeating: 0, count: count)
         for i in 0..<count {
             var e: Float = 0
@@ -750,15 +1192,9 @@ extension BeanStore {
         }
     }
 
-    /// 给已经录好的录音算一条波形，用在播放条上。
+    /// 给已经录好的录音算一条波形，用在播放条上（分块扫描并带缓存）。
     nonisolated static func waveform(of url: URL, bars: Int = 160) -> [Float] {
-        guard let samples = try? QwenASR.loadMono16k(url), samples.count > bars else { return [] }
-        let step = samples.count / bars
-        return (0..<bars).map { b in
-            var peak: Float = 0
-            for j in stride(from: b * step, to: (b + 1) * step, by: 8) { peak = max(peak, abs(samples[j])) }
-            return min(1, peak.squareRoot() * 1.4)
-        }
+        AudioStream.waveform(of: url, bars: bars)
     }
 
     // MARK: 改写
@@ -779,8 +1215,9 @@ extension BeanStore {
         Task {
             defer { rewriting.remove(id) }
             do {
-                let text = try await withLLM { config in
-                    try await Analyzer.rewrite(material: material, instruction: finalInstruction, profession: profession, config: config)
+                let text = try await withLLM(task: .rewrite, tier: .primary, recordingID: id) { config in
+                    let res = try await Analyzer.rewriteDetailed(material: material, instruction: finalInstruction, profession: profession, config: config)
+                    return (res.content, res.usage)
                 }
                 if let i = recordings.firstIndex(where: { $0.id == id }) {
                     recordings[i].rewrites.insert(Rewrite(name: template == .custom ? String(localized: "自定义") : template.name, text: text), at: 0)
@@ -840,6 +1277,46 @@ extension BeanStore {
         return FileManager.default.isExecutableFile(atPath: url.path) ? url : nil
     }
 
+    var mcpMaskedAddress: String { "\(Self.mcpAddress)?token=••••••••" }
+
+    func mcpToken(createIfMissing: Bool = false) -> String {
+        let existing = Keychain.get("mcpToken")
+        if MCPHTTPPolicy.isValidTokenFormat(existing) { return existing }
+        guard createIfMissing else { return "" }
+        let fresh = MCPHTTPPolicy.generateToken()
+        guard Keychain.set(fresh, for: "mcpToken") else {
+            addLog("无法将本机 HTTP MCP 令牌存入钥匙串")
+            return ""
+        }
+        return fresh
+    }
+
+    func mcpAuthenticatedAddress() -> String? {
+        let token = mcpToken(createIfMissing: true)
+        guard !token.isEmpty else { return nil }
+        return "\(Self.mcpAddress)?token=\(token)"
+    }
+
+    func setHTTPMCPEnabled(_ enabled: Bool) {
+        settings.httpMCPEnabled = enabled
+        if enabled { startMCPServer() } else { stopMCPServer() }
+    }
+
+    @discardableResult
+    func rotateMCPToken() -> Bool {
+        let fresh = MCPHTTPPolicy.generateToken()
+        guard Keychain.set(fresh, for: "mcpToken") else {
+            addLog("重置本机 HTTP MCP 令牌失败")
+            return false
+        }
+        addLog("已重置本机 HTTP MCP 令牌")
+        if settings.httpMCPEnabled {
+            stopMCPServer()
+            startMCPServer()
+        }
+        return true
+    }
+
     /// 把 App 自带的命令行工具装到 ~/.local/bin/beanpod（AI 助手的 MCP 配置指向这里）。
     /// 没装或和自带的不一样（App 升级了）才复制。要先删再拷：原地覆盖会让新文件一启动就被系统杀掉。
     @discardableResult
@@ -860,16 +1337,47 @@ extension BeanStore {
         }
     }
 
-    /// 豆仓开着的时候，顺带把 MCP 的网址入口也开着，给只认网址的工具（比如 Grok Bot）用。只监听本机。
+    func stopMCPServer() {
+        guard let proc = mcpServerProcess else {
+            mcpServerRunning = false
+            return
+        }
+        mcpServerProcess = nil
+        mcpServerRunning = false
+        if proc.isRunning { proc.terminate() }
+        addLog("已关闭本机 MCP 网址入口")
+    }
+
+    /// 豆仓开着且用户开启开关时，才在 127.0.0.1 启动带令牌鉴权的 HTTP MCP 入口。
     func startMCPServer() {
+        stopMCPServer()
         guard FileManager.default.isExecutableFile(atPath: Self.cliPath) else { return }
+        let token = mcpToken(createIfMissing: true)
+        guard MCPHTTPPolicy.isValidTokenFormat(token) else { return }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", #"parent=$1; shift; "$@" & child=$!; while kill -0 "$parent" 2>/dev/null && kill -0 "$child" 2>/dev/null; do sleep 1; done; kill "$child" 2>/dev/null"#,
-                       "beanpod-mcp", String(ProcessInfo.processInfo.processIdentifier), Self.cliPath, "serve", "--port", String(Self.mcpPort)]
+        p.executableURL = URL(fileURLWithPath: Self.cliPath)
+        p.arguments = ["serve", "--port", String(Self.mcpPort), "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)]
+        var env = ProcessInfo.processInfo.environment
+        env["BEANPOD_MCP_TOKEN"] = token
+        p.environment = env
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
-        if (try? p.run()) != nil { addLog("MCP 网址入口：\(Self.mcpAddress)") }
+        p.terminationHandler = { [weak self] proc in
+            Task { @MainActor [weak self] in
+                if self?.mcpServerProcess === proc {
+                    self?.mcpServerProcess = nil
+                    self?.mcpServerRunning = false
+                }
+            }
+        }
+        do {
+            try p.run()
+            mcpServerProcess = p
+            mcpServerRunning = true
+            addLog("MCP 网址入口已启动：\(Self.mcpAddress)（已启用本机令牌鉴权）")
+        } catch {
+            addLog("MCP 网址入口没启动起来：\(error.localizedDescription)")
+        }
     }
     #endif
 
@@ -917,50 +1425,117 @@ extension BeanStore {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: inboxFolder, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
         for file in files where !file.lastPathComponent.hasPrefix(".") {
-            // 还在写入的文件先不碰：两秒内改过的等下一轮
+            // 还在写入或正在后台导入的文件先不碰：两秒内改过的等下一轮
+            guard !importingFiles.contains(file.standardizedFileURL.path) else { continue }
             let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             guard Date.now.timeIntervalSince(modified) > 2, !file.hasDirectoryPath else { continue }
             importFile(file)
         }
     }
 
+    func allocateRecordingID(near date: Date = .now) -> UInt32 {
+        var id = UInt32(max(0, date.timeIntervalSince1970))
+        while recordings.contains(where: { $0.id == id })
+            || trash.contains(where: { $0.recording.id == id })
+            || reservedImportIDs.contains(id) {
+            id += 1
+        }
+        reservedImportIDs.insert(id)
+        return id
+    }
+
     /// consume：处理完把原文件删掉。收件箱里的文件是这样；用户自己选的文件不动它。
-    func importFile(_ file: URL, consume: Bool = true, processNow: Bool = true) {
-        let fm = FileManager.default
-        var id = UInt32(Date.now.timeIntervalSince1970)
-        while recordings.contains(where: { $0.id == id }) { id += 1 }
+    func importFile(_ file: URL, consume: Bool = true, processNow: Bool = true, securityScoped: Bool = false) {
+        let granted = securityScoped ? file.startAccessingSecurityScopedResource() : false
+        Task {
+            defer { if granted { file.stopAccessingSecurityScopedResource() } }
+            _ = await self.importFileAsync(file, consume: consume, processNow: processNow)
+        }
+    }
+
+    @discardableResult
+    func importFileAsync(_ file: URL, consume: Bool = true, processNow: Bool = true,
+                         onProgress: (@Sendable (Double?) -> Void)? = nil) async -> UInt32? {
+        let key = file.standardizedFileURL.path
+        guard importingFiles.insert(key).inserted else { return nil }
+        importingCount += 1
+        defer {
+            importingFiles.remove(key)
+            importingCount = max(0, importingCount - 1)
+        }
+
         let ext = file.pathExtension.lowercased()
         // 文件名前面的「时间戳-」是命令行加的防重名前缀，标题里不要
         var name = file.deletingPathExtension().lastPathComponent
         if let dash = name.firstIndex(of: "-"), name[..<dash].allSatisfy(\.isNumber) { name = String(name[name.index(after: dash)...]) }
 
         if ["md", "txt"].contains(ext) {
-            guard var text = try? String(contentsOf: file, encoding: .utf8) else { reject(file, String(localized: "读不出文字"), consume); return }
+            let rawText: String? = await Task.detached(priority: .userInitiated) {
+                try? String(contentsOf: file, encoding: .utf8)
+            }.value
+            guard var text = rawText else { reject(file, String(localized: "读不出文字"), consume); return nil }
             var title: String?
             if text.hasPrefix("# "), let end = text.firstIndex(of: "\n") {
                 title = String(text[text.index(text.startIndex, offsetBy: 2)..<end]).trimmingCharacters(in: .whitespaces)
                 text = String(text[end...])
             }
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { reject(file, String(localized: "内容是空的"), consume); return }
+            guard !text.isEmpty else { reject(file, String(localized: "内容是空的"), consume); return nil }
+            let id = allocateRecordingID()
+            defer { reservedImportIDs.remove(id) }
             var rec = Recording(id: id, size: UInt32(text.utf8.count), date: .now, duration: 0)
             rec.downloaded = true; rec.textOnly = true; rec.origin = "文字笔记"
             rec.title = title; rec.transcript = text; rec.transcribedBy = "外部文字"
             recordings.insert(rec, at: 0)
-            if consume { try? fm.removeItem(at: file) }
+            if consume { try? FileManager.default.removeItem(at: file) }
             addLog("导入文字笔记 \(id)")
-        } else {
-            let source = file
-            guard let samples = Self.decodeAnyAudio(source), samples.count > 1600 else { reject(file, String(localized: "不是能识别的音频"), consume); return }
-            do { try QwenASR.wav(samples).write(to: wavURL(id), options: .atomic) } catch { reject(file, String(localized: "写不进磁盘"), consume); return }
-            var rec = Recording(id: id, size: UInt32(samples.count * 2), date: .now, duration: Double(samples.count) / 16000)
+            saveLibrary()
+            if processNow { process(id) }
+            return id
+        }
+
+        let id = allocateRecordingID()
+        defer { reservedImportIDs.remove(id) }
+        let dest = wavURL(id)
+        // 创建、更新、清理必须用同一个 id：直接复用 ImportJob 自带的 id。
+        let importJob = ImportJob(name: name)
+        let jobID = importJob.id
+        importJobs.append(importJob)
+        defer { importJobs.removeAll { $0.id == jobID } }
+        let report: @Sendable (Double?) -> Void = { [weak self] p in
+            Task { @MainActor in
+                if let k = self?.importJobs.firstIndex(where: { $0.id == jobID }) {
+                    let previous = self?.importJobs[k].progress
+                    self?.importJobs[k].progress = ProgressGate.apply(p, after: previous)
+                    if p == nil { self?.importJobs[k].phase = "正在转换音频格式（等待模型/工具）" }
+                }
+            }
+            onProgress?(p)
+        }
+        if !consume {
+            toast("arrow.down.doc", String(localized: "正在后台导入「\(file.lastPathComponent)」…"))
+        }
+        do {
+            let result = try await Task.detached(priority: .userInitiated) {
+                try AudioStream.transcodeToMono16kWAV(from: file, to: dest, minSamples: 1601, onProgress: report)
+            }.value
+            var rec = Recording(id: id, size: UInt32(clamping: result.byteSize), date: .now, duration: result.duration)
             rec.downloaded = true; rec.origin = "导入的音频"; rec.title = name
             recordings.insert(rec, at: 0)
-            if consume { try? fm.removeItem(at: file) }
+            if consume { try? FileManager.default.removeItem(at: file) }
             addLog("导入音频 \(file.lastPathComponent) → \(id)")
+            saveLibrary()
+            if processNow, settings.autoProcess { process(id) }
+            return id
+        } catch AudioStreamError.writeFailed, AudioStreamError.wavTooLarge {
+            try? FileManager.default.removeItem(at: dest)
+            reject(file, String(localized: "写不进磁盘"), consume)
+            return nil
+        } catch {
+            try? FileManager.default.removeItem(at: dest)
+            reject(file, String(localized: "不是能识别的音频"), consume)
+            return nil
         }
-        saveLibrary()
-        if processNow, settings.autoProcess || recordings.first?.textOnly == true { process(id) }
     }
 
     /// 处理不了的文件挪到「没能导入」里，不删，也不反复重试。
@@ -1028,6 +1603,32 @@ extension BeanStore {
         job.start()
     }
 
+    #if os(macOS)
+    /// 下载（或接着下载）声纹模型：说话人分割 + 中英声纹向量（CAM++）。
+    func downloadSpeakerModels() {
+        if let job = speakerJob { job.start(); return }
+        let job = DownloadJob(files: SpeakerModels.defaults, folder: SpeakerEngine.modelFolder)
+        job.onFinish = { [weak self] ok in self?.speakerJob = nil; self?.refreshASRAvailability(); if ok { self?.addLog("声纹模型下载好了") } }
+        speakerJob = job
+        job.start()
+    }
+
+    /// 只补 1.8 MB 的 Silero VAD；已有两件套的用户不需要重下 34 MB。
+    func downloadSileroVAD() {
+        if vadJob != nil { return }
+        guard !vadModelReady else { return }
+        let job = DownloadJob(files: [SpeakerModels.sileroVAD], folder: SpeakerEngine.modelFolder)
+        job.onFinish = { [weak self] ok in
+            guard let self else { return }
+            self.vadJob = nil
+            self.refreshASRAvailability()
+            if ok { self.addLog("语音降噪模型（Silero VAD）下载好了") }
+        }
+        vadJob = job
+        job.start()
+    }
+    #endif
+
     /// 上次没下完的（模型文件夹里有 .part），打开设置时显示成「已暂停」，点继续就接着下。
     func restorePausedDownloads() {
         func paused(_ files: [ModelFile], _ folder: URL) -> DownloadJob? {
@@ -1044,6 +1645,16 @@ extension BeanStore {
             j.onFinish = { [weak self] _ in self?.llmJob = nil; self?.refreshASRAvailability() }
             llmJob = j
         }
+        #if os(macOS)
+        if speakerJob == nil, let j = paused(SpeakerModels.defaults, SpeakerEngine.modelFolder) {
+            j.onFinish = { [weak self] _ in self?.speakerJob = nil; self?.refreshASRAvailability() }
+            speakerJob = j
+        }
+        if vadJob == nil, let j = paused([SpeakerModels.sileroVAD], SpeakerEngine.modelFolder) {
+            j.onFinish = { [weak self] _ in self?.vadJob = nil; self?.refreshASRAvailability() }
+            vadJob = j
+        }
+        #endif
     }
 
     #if os(macOS)

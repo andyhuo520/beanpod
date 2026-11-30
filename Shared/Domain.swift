@@ -195,17 +195,20 @@ nonisolated struct Segment: Codable, Equatable, Identifiable {
     var clean: String?
     /// 第几位说话人（从 0 起）。没标记就是空。
     var speaker: Int?
+    /// 这一句的结束时间（秒）。旧 `library.json` 没有这个字段，解码时缺省为 nil 以保持向后兼容。
+    var end: TimeInterval?
     var id: TimeInterval { start }
 
-    init(start: TimeInterval, text: String, clean: String? = nil, speaker: Int? = nil) {
-        self.start = start; self.text = text; self.clean = clean; self.speaker = speaker
+    init(start: TimeInterval, text: String, clean: String? = nil, speaker: Int? = nil, end: TimeInterval? = nil) {
+        self.start = start; self.text = text; self.clean = clean; self.speaker = speaker; self.end = end
     }
 
-    private enum CodingKeys: String, CodingKey { case start, text, clean, speaker }
+    private enum CodingKeys: String, CodingKey { case start, end, text, clean, speaker }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         start = try c.decode(TimeInterval.self, forKey: .start)
+        end = try c.decodeIfPresent(TimeInterval.self, forKey: .end)
         text = try c.decode(String.self, forKey: .text)
         clean = try c.decodeIfPresent(String.self, forKey: .clean)
         speaker = try c.decodeIfPresent(Int.self, forKey: .speaker)
@@ -344,18 +347,90 @@ nonisolated struct LinkJob: Identifiable, Equatable {
     var working = false
     /// 导入时单独勾的「保留画面」；nil 表示按设置里的规则。
     var keepVideo: Bool?
+    /// 当前阶段：下载音轨 / 正在转换音频格式 / 校验入库。
+    var phase: String = "下载音轨"
+}
+
+/// 本地文件导入任务：展示真实转码进度，失败后由调用方移除。
+nonisolated struct ImportJob: Identifiable, Equatable {
+    let id = UUID()
+    var name: String
+    var phase: String = "正在转换音频格式"
+    /// nil 表示 ffmpeg 兜底等未知进度，UI 显示流动条。
+    var progress: Double?
 }
 
 nonisolated struct NoteSection: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable, Equatable { case fact, quote, reflection, advice }
     var heading: String
     var items: [String]
-    var id: String { heading }
+    /// 旧 library.json 缺这个键时按 `.fact` 解码，保持兼容。
+    var kind: Kind = .fact
+    var id: String { "\(kind.rawValue):\(heading)" }
+
+    private enum CodingKeys: String, CodingKey { case heading, items, kind }
+
+    init(heading: String, items: [String], kind: Kind = .fact) {
+        self.heading = heading; self.items = items; self.kind = kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        heading = try c.decode(String.self, forKey: .heading)
+        items = try c.decodeIfPresent([String].self, forKey: .items) ?? []
+        kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .fact
+    }
 }
 
 nonisolated struct Todo: Codable, Equatable, Identifiable {
     var id = UUID()
     var text: String
     var done = false
+}
+
+/// 模型等待超时判定：历史均值 2 倍或 90 秒取大；队列等待不进入这里。
+nonisolated enum WaitGate {
+    static func tooLong(progressAge: TimeInterval, baseline: Double) -> Bool {
+        progressAge > max(2 * (baseline > 0 ? baseline : 25), 90)
+    }
+}
+
+/// 按「已成功完成的批次」计算阶段进度，与实际返回顺序无关。
+nonisolated enum StageProgress {
+    static func fraction(completed: Int, total: Int) -> Double {
+        guard total > 0 else { return 1 }
+        return min(1, max(0, Double(completed) / Double(total)))
+    }
+}
+
+/// 进度单调护栏：同一阶段的更新只前进不后退；nil 表示未知，交给 UI 显示等待态。
+nonisolated enum ProgressGate {
+    static func apply(_ next: Double?, after previous: Double?) -> Double? {
+        guard let next else { return nil }
+        return max(0, min(1, max(next, previous ?? 0)))
+    }
+
+    static func isDownloadCallback(phase: String) -> Bool { phase == "下载音轨" }
+}
+
+/// 自动整理与手动润色共用一条处理槽位，双向互斥；失败后槽位释放即可重试。
+nonisolated enum ProcessingGate {
+    static func canStart(stageActive: Bool, polishing: Bool) -> Bool { !stageActive && !polishing }
+}
+
+/// 本次请求的待提交风格优先于已落盘风格；失败时它仍在 pending 里，重试仍用同一模板。
+nonisolated enum NoteStyleResolver {
+    static func resolve(existing: String?, pending: String?, isMaterial: Bool,
+                        defaultMaterial: String, defaultPersonal: String) -> String {
+        pending ?? existing ?? (isMaterial ? defaultMaterial : defaultPersonal)
+    }
+}
+
+nonisolated enum TodoMerge {
+    /// 直接保留旧待办对象（含 UUID 与各自的勾选状态）；同名一勾一未勾也不会互相覆盖。
+    static func keepingLegacy(_ existing: [Todo], appending new: [String]) -> [Todo] {
+        existing.isEmpty ? new.map { Todo(text: $0) } : existing
+    }
 }
 
 nonisolated struct Recording: Identifiable, Equatable, Codable {
@@ -386,10 +461,16 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
     /// 场景是用户手动改的，重新整理时不再让模型改。
     var sceneLocked = false
     var summary: String?
+    /// 用户为这条录音选的笔记风格（素材/个人轨道的 rawValue），缺省表示尚未按新模板重整。
+    var noteStyle: String?
     var sections: [NoteSection] = []
     var todos: [Todo] = []
     var tags: [String] = []
     var people: [String] = []
+    /// `people` 里由声纹认出来的那几位。重新整理时只换掉这部分，保留模型从内容里提到的其它人名。
+    var voicePeople: [String] = []
+    /// 用户把这条录音排除出「人物」：不认人、不建卡，人物页也不显示它的发言和资料。
+    var peopleExcluded = false
     var analyzedBy: String?
     var starred = false
     /// 不是从录音豆来的：外部导入的音频，或者只有文字的笔记。
@@ -410,6 +491,7 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
     /// 用户勾了「英语学习模式」：纪要页显示学习笔记（Study.swift）
     var studyMode = false
     var study: Study?
+    var llmTokens = 0
 
     /// 从哪儿来的：哪台设备录的，还是导入的。由 origin 推出来，不另存——
     /// 录音豆下载的从来不写 origin；Mac/iPhone 录的写「Mac · 麦克风」这样；录音卡、导入、语音输入各有固定的写法。
@@ -496,7 +578,7 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case id, size, date, duration, title, titleEdited, tagsEdited, downloaded, onDevice, transcript, segments, transcribedBy, speakers, rewrites
-        case scene, sceneLocked, summary, sections, todos, tags, people, analyzedBy, starred, origin, source, project, translation, textOnly, marks, videos, typedInto, studyMode, study
+        case scene, sceneLocked, summary, noteStyle, sections, todos, tags, people, voicePeople, peopleExcluded, analyzedBy, starred, origin, source, project, translation, textOnly, marks, videos, typedInto, studyMode, study, llmTokens
     }
 
     /// 每个字段都容错读取：以后加字段，旧的记录文件照样能打开。
@@ -519,10 +601,13 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
         scene = try? c.decodeIfPresent(Scene.self, forKey: .scene)
         sceneLocked = try c.decodeIfPresent(Bool.self, forKey: .sceneLocked) ?? false
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        noteStyle = try c.decodeIfPresent(String.self, forKey: .noteStyle)
         sections = (try? c.decodeIfPresent([NoteSection].self, forKey: .sections)) ?? []
         todos = (try? c.decodeIfPresent([Todo].self, forKey: .todos)) ?? []
         tags = (try? c.decodeIfPresent([String].self, forKey: .tags)) ?? []
         people = (try? c.decodeIfPresent([String].self, forKey: .people)) ?? []
+        voicePeople = (try? c.decodeIfPresent([String].self, forKey: .voicePeople)) ?? []
+        peopleExcluded = (try? c.decodeIfPresent(Bool.self, forKey: .peopleExcluded)) ?? false
         analyzedBy = try c.decodeIfPresent(String.self, forKey: .analyzedBy)
         starred = try c.decodeIfPresent(Bool.self, forKey: .starred) ?? false
         origin = try c.decodeIfPresent(String.self, forKey: .origin)
@@ -535,6 +620,7 @@ nonisolated struct Recording: Identifiable, Equatable, Codable {
         typedInto = try? c.decodeIfPresent(String.self, forKey: .typedInto)
         studyMode = (try? c.decodeIfPresent(Bool.self, forKey: .studyMode)) ?? false
         study = try? c.decodeIfPresent(Study.self, forKey: .study)
+        llmTokens = max(0, (try? c.decodeIfPresent(Int.self, forKey: .llmTokens)) ?? 0)
     }
 }
 

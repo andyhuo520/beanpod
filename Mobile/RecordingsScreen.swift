@@ -116,9 +116,7 @@ struct RecordingsScreen: View {
             .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .movie, .plainText, .text], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
                 for url in urls {
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    store.importFile(url, consume: false)
-                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    store.importFile(url, consume: false, securityScoped: true)
                 }
             }
             .alert("新建项目", isPresented: $newProject) {
@@ -410,8 +408,11 @@ struct RecordingDetailScreen: View {
             ProgressView()
             switch stage {
             case .queued: Text("排队中…")
-            case .transcribing(let f): Text(f > 0 ? "正在转成文字 \(Int(f * 100))%" : "正在转成文字…")
-            case .analyzing: Text("正在整理纪要…")
+            case .diarizing(let f): Text("声纹分人 \(Int(f * 100))%")
+            case .transcribing(let f): Text(f.map { "正在转成文字 \(Int($0 * 100))%" } ?? "正在转成文字 · 等待模型…")
+            case .analyzing(let f): Text(f.map { "正在整理纪要 \(Int($0 * 100))%" } ?? "正在整理纪要…")
+            case .polishing(let f): Text("润色 \(Int(f * 100))%")
+            case .extractingPeople: Text("人物整理中…")
             }
         }
         .foregroundStyle(.secondary).card()

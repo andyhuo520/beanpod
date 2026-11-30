@@ -5,6 +5,8 @@ import SwiftUI
 struct DashboardView: View {
     @Environment(BeanStore.self) private var store
     @Environment(Navigator.self) private var nav
+    @State private var digestDetail: DailyDigest?
+    @State private var showLegacyTodos = false
 
     private var week: [Recording] {
         let from = Calendar.current.date(byAdding: .day, value: -7, to: .now)!
@@ -119,36 +121,35 @@ struct DashboardView: View {
         }
         .navigationTitle("总览")
         .navigationSubtitle("职业：\(store.settings.profession.name)")
+        .sheet(item: $digestDetail) { digest in digestSheet(digest) }
     }
 
     @AppStorage("dashShowStats") private var showStats = false
 
     private var recentAndTodos: some View {
         HStack(alignment: .top, spacing: 36) {
-            // 接下来要做的：最多五件，剩下的去录音页的「有待办」里看
-            VStack(alignment: .leading, spacing: 4) {
-                Text("接下来要做的").font(.system(size: 20, weight: .semibold, design: .rounded)).padding(.bottom, 8)
-                let todos = store.openTodos
-                if todos.isEmpty {
-                    Text("都做完了。").foregroundStyle(.secondary).padding(.vertical, 10)
-                }
-                ForEach(Array(todos.prefix(5).enumerated()), id: \.element.todo.id) { n, item in
-                    if n > 0 { Divider() }
-                    HStack(alignment: .top, spacing: 12) {
-                        Button { store.toggleTodo(item.recording.id, item.todo.id) } label: {
-                            Circle().strokeBorder(.tertiary, lineWidth: 1.5).frame(width: 20, height: 20).contentShape(Circle())
+            // 复盘入口始终在左上角主位；待办（含开启抽取时的）统一放在下方可折叠区。
+            VStack(alignment: .leading, spacing: 10) {
+                todayLifeCard
+                if !store.openTodos.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button { showLegacyTodos.toggle() } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: showLegacyTodos ? "chevron.down" : "chevron.right").font(.caption)
+                                Text(store.settings.todoExtractMode == .off
+                                     ? "遗留待办（\(store.openTodos.count)）"
+                                     : "接下来要做的（\(store.openTodos.count)）")
+                                    .font(.callout.weight(.medium))
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).help("做完了，勾掉").accessibilityLabel("勾掉：\(item.todo.text)")
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.todo.text).font(.body.weight(.medium)).lineLimit(2)
-                            Button("来自「\(item.recording.displayTitle)」") { nav.open(item.recording.id) }
-                                .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
+                        .buttonStyle(.plain)
+                        if showLegacyTodos { legacyTodos }
                     }
-                    .padding(.vertical, 9)
-                }
-                if todos.count > 5 {
-                    Text("还有 \(todos.count - 5) 件，在录音页的「有待办」里。").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.card))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -194,7 +195,12 @@ struct DashboardView: View {
                     HStack {
                         Label("录音豆里有 \(toDownload) 条录音还没下载", systemImage: "icloud.and.arrow.down")
                         Spacer()
-                        if store.wifiSyncWorthOffering { Button("Wi‑Fi 快传…") { nav.confirmWiFiSync = true } }
+                        if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
+                            Button("Wi‑Fi 快传（快约 10 倍）…") { nav.confirmWiFiSync = true }
+                                .buttonStyle(.borderedProminent).tint(Theme.accent)
+                        } else if store.wifiSyncWorthOffering {
+                            Button("Wi‑Fi 快传…") { nav.confirmWiFiSync = true }
+                        }
                         Button("全部下载") { store.downloadAll() }.disabled(store.pull != nil || !store.encryptionReady)
                     }
                 }
@@ -222,6 +228,85 @@ struct DashboardView: View {
                         Spacer()
                         ModelSettingsLink()
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var legacyTodos: some View {
+        ForEach(store.openTodos.prefix(6), id: \.todo.id) { item in
+            HStack(alignment: .top, spacing: 8) {
+                Button { store.toggleTodo(item.recording.id, item.todo.id) } label: {
+                    Circle().strokeBorder(.tertiary, lineWidth: 1.5).frame(width: 16, height: 16).contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                Text(item.todo.text).font(.callout).foregroundStyle(Theme.warm700).lineLimit(2)
+                Spacer()
+            }
+            .padding(.vertical, 4)
+        }
+        if store.openTodos.count > 6 {
+            Text("还有 \(store.openTodos.count - 6) 件，在录音页的「有待办」里。")
+                .font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+
+    private var todayLifeCard: some View {
+        let cal = Calendar.current
+        let todays = store.ownRecordings.filter { ($0.date.map { cal.isDate($0, inSameDayAs: .now) } ?? false) }
+        let key = DailyDigest.key()
+        let digest = store.digests[key]
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("今日数字人生").font(.system(size: 20, weight: .semibold, design: .rounded))
+            Text("今天 \(todays.count) 条 · \(hours(todays.reduce(0) { $0 + $1.duration }))")
+                .font(.callout).foregroundStyle(.secondary)
+            if let digest {
+                Text(digest.headline).font(.body.weight(.medium)).foregroundStyle(Theme.warm800).lineLimit(3)
+                if let blind = digest.blindSpotsAndAdvice.first {
+                    Text("盲区：\(blind)").font(.callout).foregroundStyle(Theme.warm600).lineLimit(2)
+                }
+            } else {
+                Text("还没有今日复盘。把今天聊过的事沉淀成一句脉络和一份盲区提醒。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                Button(digest == nil ? "生成今日复盘" : "重新生成") {
+                    Task { await store.generateDailyDigest() }
+                }
+                .buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.small)
+                .disabled(store.generatingDigestDay != nil)
+                if let digest {
+                    Button("查看完整复盘") { digestDetail = digest }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Theme.warm100.opacity(0.65), in: .rect(cornerRadius: Theme.Radius.card))
+        .overlay(alignment: .leading) { Rectangle().fill(Theme.accent).frame(width: 2) }
+    }
+
+    @ViewBuilder private func digestSheet(_ digest: DailyDigest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("今日数字人生 · \(digest.dayKey)").font(.title2.bold())
+            Text(digest.headline).font(.body.weight(.medium)).foregroundStyle(Theme.warm800)
+            digestSection("今日脉络", digest.timeline)
+            digestSection("有效决策与认知沉淀", digest.highlights)
+            digestSection("盲区与改善", digest.blindSpotsAndAdvice)
+            digestSection("明日聚焦", digest.focusTomorrow)
+            Spacer()
+            Button("完成") { digestDetail = nil }.buttonStyle(.glassProminent).tint(Theme.accent)
+        }
+        .padding(24).frame(minWidth: 420, minHeight: 320)
+    }
+
+    @ViewBuilder private func digestSection(_ title: String, _ lines: [String]) -> some View {
+        if !lines.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                ForEach(lines, id: \.self) { line in
+                    Text("• \(line)").font(.callout).foregroundStyle(Theme.warm700).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -327,8 +412,11 @@ struct Hero: View {
         if cheering, store.stages.isEmpty { return String(localized: "连上啦，随时可以开始。") }
         if let stage = store.stages.values.first {
             switch stage {
+            case .diarizing: return String(localized: "正在按声音把说话人分开…")
             case .transcribing: return String(localized: "正在把录音变成文字…")
             case .analyzing: return String(localized: "正在想这是什么场合、该记哪些重点…")
+            case .polishing: return String(localized: "正在把句子理顺…")
+            case .extractingPeople: return String(localized: "正在整理人物资料…")
             case .queued: return String(localized: "马上就来。")
             }
         }

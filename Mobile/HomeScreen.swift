@@ -119,7 +119,7 @@ struct HomeView: View {
 
     private var mood: MascotMood {
         if store.isRecording { return .listening }
-        if let stage = store.stages.values.first {
+        if let stage = store.foregroundStage {
             if case .transcribing = stage { return .writing }
             return .thinking
         }
@@ -128,10 +128,13 @@ struct HomeView: View {
 
     private var line: String {
         if store.isRecording { return store.recordingOnMac ? "在听，用的是这台 iPhone 的麦克风。" : "在听，你说。" }
-        if let stage = store.stages.values.first {
+        if let stage = store.foregroundStage {
             switch stage {
+            case .diarizing: return "正在按声音分人…"
             case .transcribing: return "正在把录音变成文字…"
             case .analyzing: return "正在想这是什么场合、该记哪些重点…"
+            case .polishing: return "正在润色文字稿…"
+            case .extractingPeople: return "正在整理人物资料…"
             case .queued: return "马上就来。"
             }
         }

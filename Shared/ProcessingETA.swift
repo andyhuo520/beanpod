@@ -19,6 +19,14 @@ extension BeanStore {
         var startsIn: TimeInterval?
         /// 转写进度（0…1），整理和排队时为空
         var fraction: Double?
+        /// 距最近一次百分比前移的时间；没有过百分比时从阶段开始计时。
+        var progressAge: TimeInterval
+        /// 模型等待超过历史均值 2 倍或 90 秒时提示；终稿停在 85% 也算。排队不计。
+        var waitingTooLong: Bool {
+            guard stage != .queued else { return false }
+            let baseline = UserDefaults.standard.double(forKey: "etaAnalysisSeconds")
+            return WaitGate.tooLong(progressAge: progressAge, baseline: baseline)
+        }
     }
 
     /// 每秒能转写几秒音频（本机模型通常十几倍速）。没测过时先按 8 倍估。
@@ -29,13 +37,25 @@ extension BeanStore {
     /// stages 变了：记下每一步开始的时间；一步做完时用实际耗时更新速度。
     func trackStages(from old: [UInt32: Stage]) {
         let now = Date.now
-        for (id, new) in stages where old[id]?.kind != new.kind {
-            if let prev = old[id], let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
-            stageSince[id] = now
+        for (id, new) in stages {
+            let prev = old[id]
+            let kindChanged = StageTiming.isNewStage(oldKind: prev?.kind, newKind: new.kind)
+            if kindChanged {
+                // 阶段切换：上一阶段按完整经过时间学习一次，再重置阶段开始时间。
+                if let prev, let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
+                stageSince[id] = now
+            } else if StageTiming.shouldRefreshWaitClock(oldKind: prev?.kind, oldProgress: prev?.progressValue,
+                                                         newKind: new.kind, newProgress: new.progressValue) {
+                // 同阶段只有进度真正前移才刷新等待时钟；stageSince 与 learn 都不动。
+            } else {
+                continue
+            }
+            stageProgressAt[id] = now
         }
         for (id, prev) in old where stages[id] == nil {
             if let since = stageSince[id] { learn(prev, id: id, took: now.timeIntervalSince(since)) }
             stageSince[id] = nil
+            stageProgressAt[id] = nil
         }
         if stages.isEmpty { batchSince = nil } else if batchSince == nil { batchSince = now }
     }
@@ -44,15 +64,15 @@ extension BeanStore {
         guard took > 1, let r = recordings.first(where: { $0.id == id }) else { return }
         let d = UserDefaults.standard
         switch stage {
-        case .transcribing:
+        case .transcribing, .diarizing:
             // 转失败了（没有文字稿）不算
             guard !r.segments.isEmpty, r.duration > 5 else { return }
             let speed = r.duration / took
             d.set(d.double(forKey: "etaASRSpeed") > 0 ? asrSpeed * 0.6 + speed * 0.4 : speed, forKey: "etaASRSpeed")
-        case .analyzing:
+        case .analyzing, .extractingPeople:
             guard r.isAnalyzed else { return }
             d.set(d.double(forKey: "etaAnalysisSeconds") > 0 ? analysisSeconds * 0.6 + took * 0.4 : took, forKey: "etaAnalysisSeconds")
-        case .queued:
+        case .queued, .polishing:
             break
         }
     }
@@ -61,6 +81,12 @@ extension BeanStore {
     private func transcribeEstimate(_ r: Recording) -> TimeInterval {
         let needs = (r.transcript ?? "").isEmpty || retranscribing.contains(r.id)
         return needs ? max(5, r.duration / asrSpeed) : 0
+    }
+
+    /// 全局进度优先显示正在处理的一条。多条活跃时按录音 ID 稳定选取。
+    var foregroundStage: Stage? {
+        stages.lazy.filter { $0.value != .queued }.min { $0.key < $1.key }?.value
+            ?? (stages.isEmpty ? nil : .queued)
     }
 
     /// 现在这一批的进度：正在做的在前，排队的按顺序在后。
@@ -74,22 +100,33 @@ extension BeanStore {
             var remaining: TimeInterval
             var fraction: Double?
             switch stage {
+            case .diarizing(let f):
+                fraction = f
+                remaining = f > 0.08 ? elapsed * (1 - f) / f : max(3, transcribeEstimate(r) * 0.4 - elapsed)
+                remaining += analysisSeconds
             case .transcribing(let f):
                 fraction = f
-                remaining = f > 0.08 ? elapsed * (1 - f) / f : max(3, transcribeEstimate(r) - elapsed)
+                remaining = f.map { $0 > 0.08 ? elapsed * (1 - $0) / $0 : max(3, transcribeEstimate(r) - elapsed) }
+                    ?? max(3, transcribeEstimate(r) - elapsed)
                 remaining += analysisSeconds
-            case .analyzing:
-                remaining = max(3, analysisSeconds - elapsed)
+            case .analyzing(let f):
+                fraction = f
+                remaining = f.map { max(3, analysisSeconds * (1 - $0)) } ?? max(3, analysisSeconds - elapsed)
+            case .polishing, .extractingPeople:
+                remaining = max(3, analysisSeconds * 0.4 - elapsed)
             case .queued:
                 remaining = 0
             }
-            items.append(ETA(id: id, stage: stage, elapsed: elapsed, remaining: remaining, fraction: fraction))
+            let progressAge = now.timeIntervalSince(stageProgressAt[id] ?? stageSince[id] ?? now)
+            items.append(ETA(id: id, stage: stage, elapsed: elapsed, remaining: remaining,
+                             fraction: fraction, progressAge: progressAge))
             ahead += remaining
         }
         for id in workQueue where stages[id] == .queued {
             guard let r = recordings.first(where: { $0.id == id }) else { continue }
             let own = transcribeEstimate(r) + analysisSeconds
-            items.append(ETA(id: id, stage: .queued, elapsed: 0, remaining: ahead + own, startsIn: ahead))
+            items.append(ETA(id: id, stage: .queued, elapsed: 0, remaining: ahead + own,
+                             startsIn: ahead, fraction: nil, progressAge: 0))
             ahead += own
         }
         return (items, ahead)
@@ -110,8 +147,24 @@ extension BeanStore {
 }
 
 extension BeanStore.Stage {
+    /// 当前阶段的百分比；nil 表示等待态。
+    var progressValue: Double? {
+        switch self {
+        case .queued, .extractingPeople: nil
+        case .diarizing(let f), .polishing(let f): f
+        case .transcribing(let f), .analyzing(let f): f
+        }
+    }
+
     /// 只看是哪一步，不管转写进度的数字
     var kind: Int {
-        switch self { case .queued: 0; case .transcribing: 1; case .analyzing: 2 }
+        switch self {
+        case .queued: 0
+        case .diarizing: 1
+        case .transcribing: 2
+        case .analyzing: 3
+        case .polishing: 4
+        case .extractingPeople: 5
+        }
     }
 }

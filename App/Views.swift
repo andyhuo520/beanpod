@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - 导航
 
 enum Route: Hashable {
-    case dashboard, all, starred, scene(Scene), knowledge, device
+    case dashboard, all, starred, scene(Scene), knowledge, people, device
     /// 从链接导入的素材。
     case materials
     /// 一个项目里的录音和素材。
@@ -46,9 +46,47 @@ final class Navigator {
     var pendingMove: Set<UInt32> = []
     var renamingProject: UUID?
     var deletingProject: UUID?
-
+    
+    /// 人物页当前选中的那位。
+    var selectedPersonID: UUID?
+    /// 要跳到哪条录音文字稿的哪一句（从人物页过来时带的时间点，到了就清掉）。
+    struct TranscriptTarget: Equatable {
+        var recording: UInt32
+        var start: TimeInterval?
+        var end: TimeInterval?
+        var localSpeaker: Int?
+    }
+    var pendingTranscriptTarget: TranscriptTarget?
+    /// 从人物页跳到文字稿后，「返回」要回到的人和页面。
+    var returnRoute: Route?
+    var returnPersonID: UUID?
+    
     func open(_ id: UInt32) { route = .all; selection = id }
-}
+
+    /// 从文字稿/纪要直达人物页并选中那位。
+    func openPerson(_ id: UUID) {
+        selectedPersonID = id
+        route = .people
+    }
+
+    /// 从人物页跳到某条录音的文字稿（切到文字稿页签、滚到并高亮目标句）。
+    func openTranscript(recording id: UInt32, start: TimeInterval?, end: TimeInterval? = nil,
+                        localSpeaker: Int? = nil, fromPerson personID: UUID?) {
+        returnRoute = route
+        returnPersonID = personID
+        pendingTranscriptTarget = TranscriptTarget(recording: id, start: start, end: end, localSpeaker: localSpeaker)
+        route = .all
+        selection = id
+    }
+    
+    /// 从文字稿回到刚才那位人物；原卡被合并时传幸存主卡 id 同步选中。
+    func backToPerson(selecting id: UUID? = nil) {
+        route = returnRoute ?? .people
+        if let id { selectedPersonID = id }
+        returnRoute = nil
+        returnPersonID = nil
+    }
+    }
 
 struct RootView: View {
     @Environment(BeanStore.self) private var store
@@ -65,6 +103,7 @@ struct RootView: View {
             switch nav.route {
             case .dashboard: DashboardView().background(Backdrop())
             case .knowledge: KnowledgeView().background(Backdrop())
+            case .people: PeopleView().background(Backdrop())
             case .device: DeviceView().background(Backdrop())
             case .trash: TrashView().background(Backdrop())
             case .dictation: DictationView().background(Backdrop())
@@ -130,25 +169,43 @@ struct RootView: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.wifi?.phase)
         .overlay(alignment: .top) {
-            // 正在从链接导入：下载要等一会儿，一直挂着让人知道进行到哪了
+            // 链接下载 0–85%、转码 85–100%；本地导入展示真实转码进度。
             if let job = store.linkJobs.first, store.wifi == nil {
                 HStack(spacing: 12) {
                     Image(systemName: "arrow.down.to.line").font(.title3).foregroundStyle(Theme.accent)
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 8) {
                             Text(job.title.map { String(localized: "正在导入「\(String($0.prefix(16)))」") } ?? String(localized: "正在下载\(job.platform)的内容…")).font(.callout.weight(.medium)).lineLimit(1)
+                            Text(job.phase).font(.caption).foregroundStyle(Theme.warm500)
                             if let p = job.progress { Text("\(Int(p * 100))%").font(.callout).monospacedDigit().foregroundStyle(.secondary) }
                             if store.linkJobs.count > 1 { Text("后面还有 \(store.linkJobs.count - 1) 条").font(.caption).foregroundStyle(.tertiary) }
                         }
                         if let p = job.progress { ProgressView(value: p).tint(Theme.accent) } else { ProgressView().progressViewStyle(.linear).tint(Theme.accent) }
                     }
-                    .frame(width: 260, alignment: .leading)
+                    .frame(width: 300, alignment: .leading)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .glassEffect(.regular, in: .rect(cornerRadius: Theme.Radius.panel))
                 .padding(.top, store.banner == nil ? 10 : 56)
                 .transition(.move(edge: .top).combined(with: .opacity))
                 .accessibilityElement(children: .combine)
+            } else if let job = store.importJobs.first {
+                HStack(spacing: 12) {
+                    Image(systemName: "square.and.arrow.down").font(.title3).foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text("正在导入「\(job.name)」").font(.callout.weight(.medium)).lineLimit(1)
+                            Text(job.phase).font(.caption).foregroundStyle(Theme.warm500)
+                            if let p = job.progress { Text("\(Int(p * 100))%").font(.callout).monospacedDigit().foregroundStyle(.secondary) }
+                        }
+                        if let p = job.progress { ProgressView(value: p).tint(Theme.accent) } else { ProgressView().progressViewStyle(.linear).tint(Theme.accent) }
+                    }
+                    .frame(width: 300, alignment: .leading)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .glassEffect(.regular, in: .rect(cornerRadius: Theme.Radius.panel))
+                .padding(.top, store.banner == nil ? 10 : 56)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.linkJobs.first?.id)
@@ -322,6 +379,7 @@ struct Sidebar: View {
         case .dashboard: 0
         case .all, .starred, .scene: 1
         case .knowledge: 2
+        case .people: 5
         case .materials: 3
         case .dictation: 4
         case .device, .project, .tag, .trash: -1
@@ -359,6 +417,7 @@ struct Sidebar: View {
                     item(String(localized: "语音输入"), "keyboard", 4, count: store.dictations.count) { nav.route = .dictation }
                 }
                 item(String(localized: "知识库"), "book.closed.fill", 2) { nav.route = .knowledge }
+                item(String(localized: "人物"), "person.2.fill", 5, count: store.pendingPeopleCount) { nav.route = .people }
             }
             projectList.padding(.top, 20)
             SidebarTags().padding(.top, 16)
@@ -386,6 +445,7 @@ struct Sidebar: View {
                 .padding(.bottom, 8)
                 .accessibilityLabel("最近删除，\(store.trash.count) 条")
             }
+            globalProgressCapsule
             Divider().overlay(Theme.warm200.opacity(0.6)).padding(.horizontal, -16).padding(.bottom, 14)
             HStack(spacing: 6) {
                 DeviceChip()
@@ -394,6 +454,40 @@ struct Sidebar: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
+    }
+
+    /// 侧栏底部全局进度胶囊：任意页面都能看到下载/导入/处理进度，点击跳到录音页。
+    @ViewBuilder private var globalProgressCapsule: some View {
+        let stage = store.foregroundStage
+        let link = store.linkJobs.first(where: { $0.working || ($0.progress ?? 0) > 0 })
+        let imported = store.importJobs.first
+        let label: String? = if let stage {
+            switch stage {
+            case .queued: "排队中"
+            case .diarizing: "声纹分人"
+            case .transcribing: "转写"
+            case .analyzing: "整理纪要"
+            case .polishing: "润色"
+            case .extractingPeople: "人物整理"
+            }
+        } else if let link { link.phase } else if let imported { imported.phase } else { nil }
+        let fraction: Double? = if let stage { stage.progressValue }
+            else if let link { link.progress } else { imported?.progress }
+        if let label {
+            Button { nav.route = .all } label: {
+                HStack(spacing: 8) {
+                    ProgressView(value: fraction).progressViewStyle(.linear).frame(width: 90)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.warm800)
+                        Text(fraction.map { "\(Int($0 * 100))%" } ?? "等待中…").font(.system(size: 10)).foregroundStyle(Theme.warm500)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Theme.warm100.opacity(0.8), in: .rect(cornerRadius: Theme.Radius.card))
+            }
+            .buttonStyle(.plain).padding(.bottom, 10)
+        }
     }
 
     /// 项目：小标题、加号，下面一个个项目。右键可以改名、删掉。
@@ -736,10 +830,24 @@ struct StageBadge: View {
             switch stage {
             case .queued:
                 Image(systemName: "clock"); Text("排队中")
+            case .diarizing(let f):
+                ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("声纹分人 \(Int(f * 100))%")
             case .transcribing(let f):
-                ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("转写 \(Int(f * 100))%")
-            case .analyzing:
-                ProgressView().controlSize(.small); Text("整理中")
+                if let f {
+                    ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("转写 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("转写中 · 等待模型")
+                }
+            case .analyzing(let f):
+                if let f {
+                    ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("整理 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("整理中")
+                }
+            case .polishing(let f):
+                ProgressView(value: f).progressViewStyle(.circular).controlSize(.small); Text("润色 \(Int(f * 100))%")
+            case .extractingPeople:
+                ProgressView().controlSize(.small); Text("人物整理中")
             }
         }
         .font(.caption).foregroundStyle(.secondary)
@@ -1174,7 +1282,12 @@ struct RecordingsView: View {
                     Button("取消下载", systemImage: "xmark.circle") { store.cancelDownloads() }
                 } else if store.recordings.contains(where: { $0.onDevice && !$0.downloaded && !$0.inProgress }) {
                     Button("全部下载", systemImage: "arrow.down.circle") { store.downloadAll() }.disabled(!store.encryptionReady)
-                    if store.wifiSyncWorthOffering { Button("用 Wi‑Fi 快传…", systemImage: "wifi") { nav.confirmWiFiSync = true } }
+                    if store.canWiFiSync, store.pendingWiFiBytes > 2 * 1024 * 1024 {
+                        Button("用 Wi‑Fi 快传（快约 10 倍）…", systemImage: "wifi") { nav.confirmWiFiSync = true }
+                            .tint(Theme.accent)
+                    } else if store.wifiSyncWorthOffering {
+                        Button("用 Wi‑Fi 快传…", systemImage: "wifi") { nav.confirmWiFiSync = true }
+                    }
                 }
             }
             Section("按场景看") {
@@ -1393,9 +1506,14 @@ struct RecordingDetail: View {
     let recording: Recording
     @State private var title = ""
     @State private var tab = 0
-
+    /// 从人物页跳过来时要高亮的句子。
+    @State private var targetStart: TimeInterval?
+    @State private var targetEnd: TimeInterval?
+    @State private var targetSpeaker: Int?
+    
     var body: some View {
         VStack(spacing: 0) {
+            returnBar
             header
             Divider().overlay(Theme.warm200.opacity(0.6))
             ScrollView {
@@ -1410,12 +1528,13 @@ struct RecordingDetail: View {
                         if recording.transcript != nil {
                             switch tab {
                             case 0: NotesView(recording: recording)
-                            case 1: TranscriptView(recording: recording)
+                            case 1: TranscriptView(recording: recording, targetStart: targetStart,
+                                                    targetEnd: targetEnd, targetSpeaker: targetSpeaker)
                             default: RewriteView(recording: recording)
                             }
-                        } else if store.stages[recording.id] == nil {
+                            } else if store.stages[recording.id] == nil {
                             notProcessed
-                        }
+                            }
                     } else {
                         notDownloaded
                     }
@@ -1453,7 +1572,11 @@ struct RecordingDetail: View {
                 .overlay(alignment: .top) { Divider().overlay(Theme.warm200.opacity(0.6)) }
             }
         }
-        .onAppear { title = recording.title ?? "" }
+        .onAppear {
+            title = recording.title ?? ""
+            consumeTranscriptTarget()
+        }
+        .onChange(of: nav.pendingTranscriptTarget, initial: true) { _, _ in consumeTranscriptTarget() }
         .confirmationDialog("从录音豆里删除这条录音？", isPresented: Bindable(nav).confirmDeviceDelete) {
             Button("删除", role: .destructive) { store.deleteFromDevice(recording.id) }
         } message: {
@@ -1461,12 +1584,51 @@ struct RecordingDetail: View {
         }
     }
 
+    /// 从人物页跳过来时，顶上留一条「返回某人」。
+    @ViewBuilder private var returnBar: some View {
+        if nav.returnPersonID != nil, nav.returnRoute == .people {
+            // 原人物已因合并被删：跟着 merge_log 找到幸存主卡；找不到就安全降级。
+            let survivor = nav.returnPersonID.flatMap { survivingPersonID(for: $0) }
+            let survivorName = survivor.flatMap { id in store.people.first(where: { $0.id == id })?.displayName }
+            let name = nav.returnPersonID.flatMap { pid in store.people.first(where: { $0.id == pid }) }
+                .map { $0.displayName.isEmpty ? String(localized: "未记名 \($0.strangerLabel)") : $0.displayName }
+                ?? survivorName
+                ?? String(localized: "人物")
+            Button { nav.backToPerson(selecting: survivor) } label: {
+                Label("返回 \(name)", systemImage: "arrow.left")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.warm700)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Theme.warm100, in: .rect(cornerRadius: Theme.Radius.card))
+            }
+            .buttonStyle(.plain).keyboardShortcut("[", modifiers: [.command, .option]).help("返回人物（⌘⌥[）")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24).padding(.top, 12)
+        }
+    }
+    
+    /// 返回条选卡：原卡被合并删掉时从尚未撤销的 merge_log 找幸存主卡。
+    private func survivingPersonID(for pid: UUID) -> UUID? {
+        guard let db = store.peopleDB, let logs = try? db.pendingMergeLogs(),
+              let log = logs.first(where: { $0.secondary == pid }) else { return nil }
+        return store.people.first(where: { $0.id == log.primary })?.id
+    }
+
+    /// 人物页带着时间点跳过来：切到文字稿、把目标句交给 TranscriptView 高亮。
+    private func consumeTranscriptTarget() {
+        guard let t = nav.pendingTranscriptTarget, t.recording == recording.id else { return }
+        nav.pendingTranscriptTarget = nil
+        tab = 1
+        targetStart = t.start
+        targetEnd = t.end
+        targetSpeaker = t.localSpeaker
+    }
+
     /// 顶上一块：场景、时间、一排工具；下面是标题和三个页签。
     private var header: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(Scene.allCases) { s in
+    VStack(alignment: .leading, spacing: 16) {
+    HStack(spacing: 8) {
+    Menu {
+    ForEach(Scene.allCases) { s in
                         Button { store.setScene(recording.id, s) } label: { Label(s.name, systemImage: s.icon) }
                     }
                 } label: {
@@ -1528,13 +1690,27 @@ struct RecordingDetail: View {
                     Menu("移到项目") { ProjectMenuItems(ids: [recording.id]) }
                     Divider()
                     Button("重新整理纪要") { store.process(recording.id) }.disabled(recording.transcript == nil)
+                    Button(store.polishing.contains(recording.id) ? "正在用 AI 润色文字稿…" : "用 AI 润色文字稿") {
+                        store.polishRecording(recording.id)
+                    }
+                    .disabled(recording.segments.isEmpty || !store.lightAnalysisAvailable || store.polishing.contains(recording.id) || store.stages[recording.id] != nil)
                     Button("重新转写") { store.process(recording.id, retranscribe: true) }.disabled(recording.textOnly)
+                    if store.peopleDB != nil, !recording.textOnly {
+                    Divider()
+                    // 这条录音不参与「人物」：不再分人，也不进任何人的时间线与资料
+                    Toggle(isOn: Binding(get: { recording.peopleExcluded },
+                    set: { store.setPeopleExcluded(recordingID: recording.id, $0) })) {
+                    Label("排除出「人物」", systemImage: "person.slash")
+                    }
+                    }
                     Button(store.settings.asrConfig == nil ? "交给云端重转（先在设置里配好云端转写）" : "交给云端重转") {
                         store.process(recording.id, retranscribe: true, cloud: true)
                     }
                     .disabled(recording.textOnly || store.settings.asrConfig == nil || store.settings.engine == .cloud)
                     if recording.isMaterial {
                         Divider()
+                        Button("重新下载音频（保留笔记/字幕）") { store.redownloadMaterialAudio(recording.id) }
+                            .disabled(recording.source == nil || store.stages[recording.id] != nil)
                         if store.hasVideo(recording.id) {
                             Button("删掉画面（保留声音和文字稿）") { store.removeVideo(recording.id) }
                         } else {
@@ -1547,7 +1723,7 @@ struct RecordingDetail: View {
                         Button("打开原链接") { NSWorkspace.shared.open(url) }
                         Button("拷贝原链接") { copy(source) }
                     }
-                    if recording.origin == nil { Button("在访达中显示音频") { store.reveal(recording.id) } }
+                    if !recording.textOnly && recording.downloaded { Button("在访达中显示音频") { store.reveal(recording.id) } }
                     if let url = FeishuSync.shared.link(for: recording.id) { Button("在飞书妙记里打开") { NSWorkspace.shared.open(url) } }
                 }
                 .disabled(store.stages[recording.id] != nil)
@@ -1570,6 +1746,9 @@ struct RecordingDetail: View {
             parts.append(thisYear ? d.formatted(.dateTime.month().day().hour().minute()) : d.formatted(.dateTime.year().month().day().hour().minute()))
         }
         if !recording.textOnly { parts.append(spokenDuration(recording.duration)) }
+        if recording.llmTokens > 0 {
+            parts.append(String(localized: "AI \(LLMUsageLedger.formatTokens(recording.llmTokens)) tokens"))
+        }
         return "•  " + parts.joined(separator: "  •  ")
     }
 
@@ -1578,10 +1757,24 @@ struct RecordingDetail: View {
             switch stage {
             case .queued:
                 Image(systemName: "clock"); Text("排队中，等前面的处理完")
+            case .diarizing(let f):
+                ProgressView(value: f).frame(width: 140); Text("正在声纹分人 \(Int(f * 100))%")
             case .transcribing(let f):
-                ProgressView(value: f).frame(width: 140); Text("正在本机转写 \(Int(f * 100))%")
-            case .analyzing:
-                ProgressView().controlSize(.small); Text("正在判断场景、整理纪要…")
+                if let f {
+                    ProgressView(value: f).frame(width: 140); Text("正在本机转写 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("正在转写 · 等待模型返回…")
+                }
+            case .analyzing(let f):
+                if let f {
+                    ProgressView(value: f).frame(width: 140); Text("正在整理纪要 \(Int(f * 100))%")
+                } else {
+                    ProgressView().controlSize(.small); Text("正在判断场景、整理纪要…")
+                }
+            case .polishing(let f):
+                ProgressView(value: f).frame(width: 140); Text("正在用 AI 润色文字稿 \(Int(f * 100))%")
+            case .extractingPeople:
+                ProgressView().controlSize(.small); Text("正在整理人物背景与往来…")
             }
         }
         .font(.callout).foregroundStyle(.secondary)
@@ -1989,7 +2182,35 @@ struct RewriteView: View {
 
 struct NotesView: View {
     @Environment(BeanStore.self) private var store
+    @Environment(Navigator.self) private var nav
     let recording: Recording
+    @State private var styleChoice = ""
+
+    private var styleOptions: [(value: String, name: String)] {
+        if recording.isMaterial {
+            return AppSettings.MaterialNoteStyle.allCases.map { (value: $0.rawValue, name: $0.name) }
+        }
+        return AppSettings.PersonalNoteStyle.allCases.map { (value: $0.rawValue, name: $0.name) }
+    }
+
+    private var currentStyle: String {
+        recording.noteStyle ?? (recording.isMaterial
+            ? store.settings.materialNoteStyle.rawValue
+            : store.settings.personalNoteStyle.rawValue)
+    }
+
+    private var styleSwitcher: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("笔记风格", selection: $styleChoice) {
+                ForEach(styleOptions, id: \.value) { Text($0.name).tag($0.value) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            Button("按此风格重新整理") { store.reanalyze(recording.id, style: styleChoice) }
+                .buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.small)
+                .disabled(styleChoice == currentStyle || store.stages[recording.id] != nil)
+        }
+        .onAppear { if styleChoice.isEmpty { styleChoice = currentStyle } }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -2009,12 +2230,15 @@ struct NotesView: View {
 
     private var normal: some View {
         VStack(alignment: .leading, spacing: 20) {
+            styleSwitcher
             if let summary = recording.summary {
-                Card(title: String(localized: "摘要"), icon: "text.alignleft") {
+                Card(title: recording.isMaterial ? String(localized: "核心观点") : String(localized: "核心脉络"),
+                     icon: "text.alignleft") {
                     Text(MarkdownView.inline(summary)).font(.system(size: 14)).foregroundStyle(Theme.warm700).textSelection(.enabled).lineSpacing(5)
                 }
             }
-            ForEach(recording.sections) { section in
+            // 事实沉淀层
+            ForEach(recording.sections.filter { $0.kind == .fact }) { section in
                 Card(title: section.heading, icon: "checklist") {
                     ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -2023,6 +2247,43 @@ struct NotesView: View {
                         }
                     }
                 }
+            }
+            // 原话金句：时间戳可点直接跳播
+            ForEach(recording.sections.filter { $0.kind == .quote }) { section in
+                Card(title: section.heading, icon: "quote.bubble") {
+                    ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(MarkdownView.inline(item)).font(.system(size: 14)).foregroundStyle(Theme.warm700).textSelection(.enabled).lineSpacing(4)
+                            HStack(spacing: 6) {
+                                ForEach(NoteTimestamp.marks(in: item), id: \.range.lowerBound) { mark in
+                                    timestampButton(mark)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 复盘与 AI 视角：独立暖纸底 + 玫瑰红细左边框，与事实严格分区
+            let aiSections = recording.sections.filter { $0.kind == .reflection || $0.kind == .advice }
+            if !aiSections.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("AI 观察 · 仅供复盘参考", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                    ForEach(aiSections) { section in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(section.heading).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.warm900)
+                            ForEach(Array(section.items.enumerated()), id: \.offset) { _, item in
+                                Text(MarkdownView.inline(item)).font(.system(size: 13)).foregroundStyle(Theme.warm700).lineSpacing(4)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(Theme.warm100.opacity(0.65), in: .rect(cornerRadius: Theme.Radius.card))
+                        .overlay(alignment: .leading) { Rectangle().fill(Theme.accent).frame(width: 2) }
+                    }
+                }
+                .padding(12)
+                .background(Theme.surface, in: .rect(cornerRadius: Theme.Radius.card))
             }
             if !recording.todos.isEmpty {
                 Card(title: String(localized: "待办"), icon: "checkmark.square.fill") {
@@ -2041,7 +2302,9 @@ struct NotesView: View {
             if !recording.tags.isEmpty || !recording.people.isEmpty {
                 // 人物和标签多的时候一行放不下：换行排，不能挤在一行里把字压成竖排（issue #2）
                 FlowLayout(spacing: 6) {
-                    ForEach(recording.people, id: \.self) { p in chip(p, "person.fill") }
+                    // 只查一次人物库，禁止在 ForEach 内逐芯片同步查 SQLite。
+                    let names = personIDByName
+                    ForEach(recording.people, id: \.self) { p in personChip(p, ids: names) }
                     ForEach(recording.tags, id: \.self) { t in chip(t, "number") }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -2063,6 +2326,39 @@ struct NotesView: View {
         }
     }
 
+    private func timestampButton(_ mark: NoteTimestamp.Mark) -> some View {
+        Button { store.play(recording.id, at: mark.seconds) } label: { Text(mark.text) }
+            .buttonStyle(.plain)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(Theme.accent)
+            .help("跳到 \(mark.text)")
+    }
+
+    /// 当前录音的人物名 → 人物 id：优先本录音的发言归属，其次无重名歧义的姓名匹配。
+    private var personIDByName: [String: UUID] {
+        var map: [String: UUID] = [:]
+        let utterances = (try? store.peopleDB?.listUtterances(recordingID: recording.id)) ?? []
+        for pid in utterances.compactMap(\.personID) {
+            guard let name = store.people.first(where: { $0.id == pid })?.displayName, !name.isEmpty else { continue }
+            if map[name] == nil { map[name] = pid }
+        }
+        let groups = Dictionary(grouping: store.people.filter { $0.status == .confirmed && !$0.displayName.isEmpty },
+                                by: \.displayName)
+        for (name, group) in groups where group.count == 1 && map[name] == nil { map[name] = group[0].id }
+        return map
+    }
+
+    /// 纪要人物芯片：能唯一定位到已确认人物时点一下直达人物页。
+    @ViewBuilder private func personChip(_ text: String, ids: [String: UUID]) -> some View {
+        let pid = ids[text]
+        if let pid {
+            Button { nav.openPerson(pid) } label: { chip(text, "person.fill") }
+                .buttonStyle(.plain).help("打开「\(text)」的人物页")
+        } else {
+            chip(text, "person.fill")
+        }
+    }
+
     private func chip(_ text: String, _ icon: String) -> some View {
         Text(icon == "number" ? "# " + text.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) : text)
             .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.warm700)
@@ -2081,9 +2377,14 @@ struct NotesView: View {
 }
 
 struct TranscriptView: View {
-    @Environment(BeanStore.self) private var store
-    let recording: Recording
-    @State private var showClean = true
+@Environment(BeanStore.self) private var store
+@Environment(Navigator.self) private var nav
+let recording: Recording
+/// 从人物页跳过来时要滚到并高亮的句子开头。
+var targetStart: TimeInterval? = nil
+var targetEnd: TimeInterval? = nil
+var targetSpeaker: Int? = nil
+@State private var showClean = true
     @State private var editing = false
     @State private var replacing = false
     @State private var wrong = ""
@@ -2099,8 +2400,18 @@ struct TranscriptView: View {
     @AppStorage("sentenceLoop") private var loopOn = false
     @AppStorage("followPlayback") private var follow = true
     @State private var hovered: TimeInterval?
+    /// 正在高亮的句子（从人物页跳过来时短暂点亮）。
+    @State private var highlight: TimeInterval?
+    /// 全表只维护一个按需挂载的说话人选择器，绝不逐行创建 NSPopUpButton。
+    @State private var speakerPickerTarget: SpeakerPickerTarget?
 
-    enum Shown: String, CaseIterable {
+    struct SpeakerPickerTarget: Identifiable, Equatable {
+        let id = UUID()
+        var segmentStart: TimeInterval
+        var localSpeaker: Int?
+    }
+
+    enum Shown: String, CaseIterable, Equatable {
         case original = "原文", both = "双语", translated = "译文"
         /// 显示用的名字（rawValue 只当标识用）。
         var name: String {
@@ -2112,6 +2423,12 @@ struct TranscriptView: View {
         }
     }
 
+    private struct RowMeta {
+        var marked: Set<TimeInterval>
+    }
+
+    private let palette: [Color] = Theme.speakers
+
     private var hasClean: Bool { recording.segments.contains { $0.clean != nil } }
     private var translation: Translation? { recording.translation }
     /// 这一句的译文（分句数对不上就不显示，免得错位）。
@@ -2122,9 +2439,38 @@ struct TranscriptView: View {
         let line = t.lines[index].trimmingCharacters(in: .whitespaces)
         return line.isEmpty ? nil : line
     }
-    private let palette: [Color] = Theme.speakers
+
+    /// 一次线性归并算出命中标记，替代行内逐句全文扫描；每句的下界用相邻下标 O(1) 现算，零数组分配。
+    private func makeRowMeta() -> RowMeta {
+        let segs = recording.segments
+        let n = segs.count
+        var marked = Set<TimeInterval>()
+        if !recording.marks.isEmpty {
+            let sorted = recording.marks.sorted()
+            var m = 0
+            for i in 0..<n {
+                let s = segs[i].start
+                let next = nextStart(i)
+                let first = i == 0
+                if !first { while m < sorted.count, sorted[m] < s { m += 1 } }
+                while m < sorted.count, sorted[m] < next {
+                    if first || sorted[m] >= s { marked.insert(s) }
+                    m += 1
+                }
+            }
+        }
+        return RowMeta(marked: marked)
+    }
+
+    /// 第 i 句的下界：下一句开头，末句用无穷大。不分配数组。
+    private func nextStart(_ i: Int) -> TimeInterval {
+        i + 1 < recording.segments.count ? recording.segments[i + 1].start : .infinity
+    }
 
     var body: some View {
+        // 每次刷新只算一遍；行视图本身是 Equatable，播放头推进时只会重绘当前一句。
+        let meta = makeRowMeta()
+        let active = activeIndex
         VStack(alignment: .leading, spacing: 14) {
             controls
             if let fix = store.pendingFix, fix.recording == recording.id { fixBar(fix) }
@@ -2153,18 +2499,47 @@ struct TranscriptView: View {
                 if let t = translated(0) { translationLine(t, solo: view == .translated) }
             }
             if canListen { listenBar }
+            if isWholeTranscript { wholeTranscriptNotice }
             ScrollViewReader { proxy in
-                VStack(alignment: .leading, spacing: 14) {
-                    ForEach(Array(recording.segments.enumerated()), id: \.element.id) { i, seg in row(seg, index: i).id(seg.start) }
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(recording.segments.enumerated()), id: \.element.id) { i, seg in
+                        TranscriptRowView(
+                            segment: seg,
+                            index: i,
+                            speakerName: seg.speaker.flatMap { recording.speakers.indices.contains($0) ? recording.speakers[$0] : nil },
+                            speakerColor: seg.speaker,
+                            translated: translated(i),
+                            isMarked: meta.marked.contains(seg.start),
+                            isCurrent: active == i,
+                            isHighlighted: highlight == seg.start,
+                            isHovered: hovered == seg.start,
+                            isDimmed: store.playingID == recording.id && active != i,
+                            canListen: canListen,
+                            useClean: showClean && seg.clean != nil,
+                            viewMode: view,
+                            editing: editing,
+                            loopCount: active == i && store.loopSpan != nil ? store.loopCount : nil,
+                            lineProgress: active == i ? progress(i) : nil,
+                            actions: rowActions
+                        )
+                        .id(seg.start)
+                    }
                 }
-                // 跟着播放滚：当前句换了就把它滚到中间
-                .onChange(of: currentIndex) { _, i in
+                .onAppear { jump(to: targetStart, end: targetEnd, speaker: targetSpeaker, proxy: proxy) }
+                .onChange(of: targetStart) { _, t in jump(to: t, end: targetEnd, speaker: targetSpeaker, proxy: proxy) }
+                // 跟着播放滚：只有当前句换了才滚，同一句内推进不会重排整个列表。
+                .onChange(of: active) { _, i in
                     guard follow, !editing, let i, store.isPlaying else { return }
                     withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(recording.segments[i].start, anchor: .center) }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // 唯一的说话人弹层：点某一句才实例化，关闭即销毁。
+        .popover(item: $speakerPickerTarget) { target in
+            speakerPicker(target)
+                .frame(width: 296)
+        }
         .alert("给这位说话人起个名字", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("名字", text: $newName)
             Button("好") { if let r = renaming { store.renameSpeaker(recording.id, r, to: newName) }; renaming = nil }
@@ -2173,6 +2548,73 @@ struct TranscriptView: View {
     }
 
     // MARK: 逐句回听
+
+    /// 滚到目标句并高亮两秒半，让人看清是从人物页哪一句跳过来的。
+    private func jump(to start: TimeInterval?, end: TimeInterval?, speaker: Int?, proxy: ScrollViewProxy) {
+        guard let start, !recording.segments.isEmpty else { return }
+        var idx: Int?
+        // ① 同说话人且与 [start, end] 区间相交，重叠最大的一句。
+        if let speaker, let end {
+            var bestOverlap = 0.0
+            for (i, seg) in recording.segments.enumerated() where seg.speaker == speaker {
+                let s = seg.start
+                let e = seg.end ?? nextStart(i)
+                let overlap = min(e, end) - max(s, start)
+                if overlap > bestOverlap { bestOverlap = overlap; idx = i }
+            }
+        }
+        // ② 同说话人且开头最接近目标。
+        if idx == nil, let speaker {
+            var bestGap = TimeInterval.infinity
+            for (i, seg) in recording.segments.enumerated() where seg.speaker == speaker {
+                let gap = abs(seg.start - start)
+                if gap < bestGap { bestGap = gap; idx = i }
+            }
+        }
+        // ③ 兜底：目标落在某句区间内则命中该句，否则取最近的一句。
+        if idx == nil {
+            idx = index(at: start) ?? (start < recording.segments[0].start ? 0 : nil)
+        }
+        guard let idx else { return }
+        let key = recording.segments[idx].start
+        withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(key, anchor: .center) }
+        highlight = key
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if highlight == key { highlight = nil }
+        }
+    }
+
+    /// 整篇只有一句、又从 0 秒开始：说明没有逐句时间戳。
+    private var isWholeTranscript: Bool {
+        recording.segments.count == 1 && recording.segments[0].start == 0 && !recording.textOnly && recording.duration > 8
+    }
+
+    /// 没有逐句时间戳就不逐句归人；把按声音切出来的说话人列出来，让人点开听。
+    private var wholeTranscriptNotice: some View {
+        let spans = Array(store.acousticTimeline(recordingID: recording.id).sorted { $0.end - $0.start > $1.end - $1.start }.prefix(8))
+            .sorted { $0.start < $1.start }
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("无逐句时间戳，无法逐句归人。下面是按声音切出来的说话人，点开听是谁在说。", systemImage: "person.wave.2")
+                .font(.callout).foregroundStyle(Theme.warm700)
+            if spans.isEmpty {
+                Text("这条没有可用的本地音频，分不出说话人。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(spans.enumerated()), id: \.offset) { _, sp in
+                    Button { store.playSpan(recording.id, sp.start...max(sp.start + 0.3, sp.end), loop: false) } label: {
+                        Label("说话人 \(sp.speaker + 1) · \(clock(sp.start)) – \(clock(sp.end))", systemImage: "play.circle")
+                            .font(.callout).foregroundStyle(Theme.warm700)
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(Theme.warm100, in: .rect(cornerRadius: Theme.Radius.card))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.warm100.opacity(0.6), in: .rect(cornerRadius: Theme.Radius.card))
+    }
 
     /// 有音频、有分句时间的才能逐句听
     private var canListen: Bool { !recording.textOnly && !recording.segments.isEmpty }
@@ -2186,29 +2628,25 @@ struct TranscriptView: View {
         return start...max(start + 0.3, end)
     }
 
-    /// 正在播的是第几句（没在播这条时为空）
-    private var currentIndex: Int? {
-        guard mine else { return nil }
-        return recording.segments.lastIndex { $0.start <= store.playhead + 0.05 }
+    /// 正在播的是第几句（没在播这条时为空）。二分查找，不再逐句扫全表。
+    private var currentIndex: Int? { mine ? index(at: store.playhead + 0.05) : nil }
+    private var activeIndex: Int? { currentIndex }
+
+    private func index(at time: TimeInterval) -> Int? {
+        let segs = recording.segments
+        var lo = 0, hi = segs.count - 1, answer: Int?
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2
+            if segs[mid].start <= time { answer = mid; lo = mid + 1 } else { hi = mid - 1 }
+        }
+        return answer
     }
 
-    /// 这一句读到哪了（0…1），按时间在这句里的比例估
+    /// 这一句读到哪了（0…1），只有当前句需要这个值。
     private func progress(_ i: Int) -> Double {
-        let s = span(i)
-        return max(0, min(1, (store.playhead - s.lowerBound) / max(0.3, s.upperBound - s.lowerBound)))
-    }
-
-    /// 读过的部分深色带底色，没读的浅色。按字数比例推进；英文推到当前单词结尾，不把一个词切成两半。
-    private func spoken(_ text: String, fraction: Double) -> AttributedString {
-        let chars = Array(text)
-        var k = Int((Double(chars.count) * fraction).rounded())
-        while k > 0, k < chars.count, chars[k - 1].isASCII, chars[k - 1].isLetter, chars[k].isASCII, chars[k].isLetter { k += 1 }
-        var a = AttributedString(text)
-        let cut = a.index(a.startIndex, offsetByCharacters: min(k, chars.count))
-        a[a.startIndex..<cut].foregroundColor = Theme.warm900
-        a[a.startIndex..<cut].backgroundColor = Theme.accent.opacity(0.16)
-        a[cut..<a.endIndex].foregroundColor = Theme.warm500
-        return a
+        let s = recording.segments[i].start
+        let next = min(nextStart(i), max(s + 0.5, recording.duration))
+        return max(0, min(1, (store.playhead - s) / max(0.3, next - s)))
     }
 
     /// 点一句：开着单句循环就循环这句，否则从这句一直往下播
@@ -2354,127 +2792,262 @@ struct TranscriptView: View {
         .glassEffect(.regular, in: .rect(cornerRadius: Theme.Radius.panel))
     }
 
-    private func row(_ seg: Segment, index: Int) -> some View {
-        let useClean = showClean && seg.clean != nil
-        let line = translated(index)
-        let marked = isMarked(seg)
-        let playingThis = canListen && currentIndex == index
-        let looping = playingThis && store.loopSpan != nil
-        return HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Button(clock(seg.start)) { store.play(recording.id, at: seg.start) }
+    // MARK: - 行动作（不参与 Equatable，避免闭包每次刷新都让所有行重绘）
+
+    private var rowActions: TranscriptRowView.Actions {
+        TranscriptRowView.Actions(
+            play: { i in store.play(recording.id, at: recording.segments[i].start) },
+            playSpan: { i in store.playSpan(recording.id, span(i), loop: false) },
+            toggleLoop: { i in loopOn = true; store.playSpan(recording.id, span(i), loop: true) },
+            pickSpeaker: { speakerPickerTarget = $0 },
+            edit: { i, text in
+                store.editSegment(recording.id, start: recording.segments[i].start, to: text,
+                                  clean: showClean && recording.segments[i].clean != nil)
+            },
+            toggleMark: { i, marked in
+                let seg = recording.segments[i]
+                if marked {
+                    let next = nextStart(i)
+                    for m in recording.marks where (i == 0 || m >= seg.start) && m < next {
+                        store.removeMark(recording.id, m)
+                    }
+                } else {
+                    store.addMark(recording.id, at: seg.start + 0.5)
+                }
+            },
+            copy: { i in
+                let seg = recording.segments[i]
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(showClean && seg.clean != nil ? seg.clean! : seg.text, forType: .string)
+            },
+            listen: { listen($0) },
+            hover: { start, inside in
+                if inside { hovered = start } else if hovered == start { hovered = nil }
+            }
+        )
+    }
+
+    // MARK: - 单一共享说话人选择器
+
+    @ViewBuilder
+    private func speakerPicker(_ target: SpeakerPickerTarget) -> some View {
+        let bound = target.localSpeaker.flatMap { try? store.peopleDB?.personID(recordingID: recording.id, localSpeaker: $0) }
+            .flatMap { pid in store.people.first(where: { $0.id == pid }) }
+        let boundName = bound.map { p in p.displayName.isEmpty ? String(localized: "未记名 \(p.strangerLabel)") : p.displayName }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("这句是谁说的").font(.headline)
+            if let bound, let name = boundName {
+                Button { nav.openPerson(bound.id); speakerPickerTarget = nil } label: {
+                    Label("查看「\(name)」", systemImage: "person.crop.circle")
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.accent)
+            }
+            // 上百位说话人/联系人也能滚动选择，底部操作不会被列表挤出弹层。
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(recording.speakers.enumerated()), id: \.offset) { n, name in
+                        Button(name) {
+                            store.setSpeaker(recording.id, start: target.segmentStart, to: n)
+                            speakerPickerTarget = nil
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button("新增说话人") {
+                        store.addSpeaker(recording.id, start: target.segmentStart)
+                        speakerPickerTarget = nil
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                    Text("改归人物").font(.caption).foregroundStyle(.secondary)
+                    if let me = store.people.first(where: \.isMe) {
+                        Button { store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: me.id); speakerPickerTarget = nil } label: {
+                            Label("我", systemImage: "person.fill")
+                        }.buttonStyle(.plain)
+                    } else {
+                        Button {
+                            if let meID = store.createPerson(name: "我", status: .confirmed, isMe: true) {
+                                store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: meID)
+                            }
+                            speakerPickerTarget = nil
+                        } label: { Label("标为我", systemImage: "person.fill") }.buttonStyle(.plain)
+                    }
+                    ForEach(store.confirmedPeople) { p in
+                        Button {
+                            store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: p.id)
+                            speakerPickerTarget = nil
+                        } label: { Label(p.displayName, systemImage: "person.crop.circle") }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        if let pid = store.createPerson(name: "", status: .pending) {
+                            store.reassignSegment(recordingID: recording.id, start: target.segmentStart, localSpeaker: target.localSpeaker, to: pid)
+                        }
+                        speakerPickerTarget = nil
+                    } label: { Label("升格为待认识人物", systemImage: "person.crop.circle.badge.questionmark") }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxHeight: 360)
+            if let n = target.localSpeaker, recording.speakers.indices.contains(n) {
+                Divider()
+                Button(bound?.status == .pending ? "给 TA 记下名字…" : "改名…") { newName = recording.speakers[n]; renaming = n; speakerPickerTarget = nil }
+                    .buttonStyle(.plain)
+                Button("不标记") { store.setSpeaker(recording.id, start: target.segmentStart, to: nil); speakerPickerTarget = nil }
+                    .buttonStyle(.plain)
+            }
+        }
+        .font(.callout)
+        .padding(12)
+    }
+}
+
+/// 一行字幕。只收值类型和动作闭包：Equatable 只比展示值，播放头推进时未变化的行直接跳过 diff。
+private struct TranscriptRowView: View, Equatable {
+    struct Actions {
+        let play: (Int) -> Void
+        let playSpan: (Int) -> Void
+        let toggleLoop: (Int) -> Void
+        let pickSpeaker: (TranscriptView.SpeakerPickerTarget) -> Void
+        let edit: (Int, String) -> Void
+        let toggleMark: (Int, Bool) -> Void
+        let copy: (Int) -> Void
+        let listen: (Int) -> Void
+        let hover: (TimeInterval?, Bool) -> Void
+    }
+
+    let segment: Segment
+    let index: Int
+    let speakerName: String?
+    let speakerColor: Int?
+    let translated: String?
+    let isMarked: Bool
+    let isCurrent: Bool
+    let isHighlighted: Bool
+    let isHovered: Bool
+    /// 仅在这条正在播放、且不是当前句时淡化；未播放的正文保持主色。
+    let isDimmed: Bool
+    let canListen: Bool
+    let useClean: Bool
+    let viewMode: TranscriptView.Shown
+    let editing: Bool
+    let loopCount: Int?
+    /// 只有正在播的那一句非 nil；其余行完全不读 playhead。
+    let lineProgress: Double?
+    let actions: Actions
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.segment == b.segment && a.index == b.index && a.speakerName == b.speakerName
+            && a.speakerColor == b.speakerColor && a.translated == b.translated
+            && a.isMarked == b.isMarked && a.isCurrent == b.isCurrent
+            && a.isHighlighted == b.isHighlighted && a.isHovered == b.isHovered
+            && a.isDimmed == b.isDimmed && a.canListen == b.canListen && a.useClean == b.useClean
+            && a.viewMode == b.viewMode && a.editing == b.editing
+            && a.loopCount == b.loopCount && a.lineProgress == b.lineProgress
+    }
+
+    private func spoken(_ text: String, fraction: Double) -> AttributedString {
+        let chars = Array(text)
+        var k = Int((Double(chars.count) * fraction).rounded())
+        while k > 0, k < chars.count, chars[k - 1].isASCII, chars[k - 1].isLetter, chars[k].isASCII, chars[k].isLetter { k += 1 }
+        var a = AttributedString(text)
+        let cut = a.index(a.startIndex, offsetByCharacters: min(k, chars.count))
+        a[a.startIndex..<cut].foregroundColor = Theme.warm900
+        a[a.startIndex..<cut].backgroundColor = Theme.accent.opacity(0.16)
+        a[cut..<a.endIndex].foregroundColor = Theme.warm500
+        return a
+    }
+
+    var body: some View {
+        let palette = Theme.speakers
+        let playingThis = canListen && isCurrent
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Button(clock(segment.start)) { actions.play(index) }
                 .buttonStyle(.plain).foregroundStyle(Theme.accent).font(.callout.monospacedDigit())
                 .frame(width: 46, alignment: .leading)
                 .help("从这里开始播放")
                 .overlay(alignment: .leading) {
-                    if marked { Image(systemName: "flag.fill").font(.caption2).foregroundStyle(Theme.accent).offset(x: -16).help("这句标了重点") }
+                    if isMarked { Image(systemName: "flag.fill").font(.caption2).foregroundStyle(Theme.accent).offset(x: -16).help("这句标了重点") }
                 }
-            speakerMenu(seg)
+            // 轻量纯 SwiftUI 按钮，零 NSPopUpButton 实例化。
+            Button {
+                actions.pickSpeaker(.init(segmentStart: segment.start, localSpeaker: segment.speaker))
+            } label: {
+                if let name = speakerName, let n = speakerColor, n >= 0 {
+                    Text(name).font(.caption.weight(.medium))
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .foregroundStyle(palette[n % palette.count])
+                        .background(palette[n % palette.count].opacity(0.14), in: Capsule())
+                } else {
+                    Image(systemName: "person.crop.circle.badge.plus").foregroundStyle(.tertiary)
+                }
+            }
+            .buttonStyle(.plain).fixedSize()
+            .help("标记这句是谁说的")
             if editing {
-                SegmentEditor(text: useClean ? (seg.clean ?? seg.text) : seg.text) { new in
-                    store.editSegment(recording.id, start: seg.start, to: new, clean: useClean)
+                SegmentEditor(text: useClean ? (segment.clean ?? segment.text) : segment.text) { new in
+                    actions.edit(index, new)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    if view != .translated || line == nil {
-                        let shown = useClean ? (seg.clean ?? seg.text) : seg.text
-                        if playingThis {
-                            // 正在读的这句：读过的部分跟着进度变深、带底色（像卡拉 OK 歌词）
-                            Text(spoken(shown, fraction: progress(index))).lineSpacing(5)
+                    if viewMode != .translated || translated == nil {
+                        let shown = useClean ? (segment.clean ?? segment.text) : segment.text
+                        if playingThis, let fraction = lineProgress {
+                            Text(spoken(shown, fraction: fraction)).lineSpacing(5)
                         } else {
-                            // 能逐句听的时候单击是「从这句播」，可选中的文字会把单击吞掉；拷贝走右键「拷贝这句」
                             Text(shown).modifier(Selectable(on: !canListen)).lineSpacing(5)
-                                .foregroundStyle(isCurrent(seg) ? .primary : .secondary)
+                                .foregroundStyle(isDimmed ? .secondary : .primary)
                         }
                     }
-                    if let line { translationLine(line, solo: view == .translated) }
+                    if let translated { translationLine(translated, solo: viewMode == .translated) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // 点句子本身就从这句播（文字还能拖选拷贝）
                 .contentShape(.rect)
-                .onTapGesture { if canListen, !editing { listen(index) } }
-                .accessibilityAction(named: "从这句播") { if canListen { listen(index) } }
-                if looping {
-                    Label("第 \(store.loopCount) 遍", systemImage: "repeat").labelStyle(.titleAndIcon)
+                .onTapGesture { if canListen { actions.listen(index) } }
+                .accessibilityAction(named: "从这句播") { if canListen { actions.listen(index) } }
+                if let loopCount {
+                    Label("第 \(loopCount) 遍", systemImage: "repeat").labelStyle(.titleAndIcon)
                         .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(Theme.accent)
                         .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(Theme.accent.opacity(0.12), in: .capsule).fixedSize()
-                } else if canListen, hovered == seg.start, !editing {
+                } else if canListen, isHovered, !editing {
                     HStack(spacing: 6) {
-                        Button { store.play(recording.id, at: seg.start) } label: { Label("从这句播", systemImage: "play.fill") }
-                        Button { store.playSpan(recording.id, span(index), loop: false) } label: { Label("这句再听", systemImage: "gobackward") }
+                        Button { actions.play(index) } label: { Label("从这句播", systemImage: "play.fill") }
+                        Button { actions.playSpan(index) } label: { Label("这句再听", systemImage: "gobackward") }
                     }
                     .buttonStyle(.glass).controlSize(.small).labelStyle(.titleAndIcon).fixedSize()
                 }
             }
         }
-        .padding(.vertical, marked || playingThis || hovered == seg.start ? 6 : 0)
-        .padding(.horizontal, marked || playingThis || hovered == seg.start ? 8 : 0)
-        .background(playingThis ? Theme.accent.opacity(0.09) : marked ? Theme.accent.opacity(0.12) : hovered == seg.start && canListen && !editing ? Theme.warm100 : .clear,
+        .padding(.vertical, isMarked || playingThis || isHovered ? 6 : 0)
+        .padding(.horizontal, isMarked || playingThis || isHovered ? 8 : 0)
+        .background(isHighlighted ? Theme.accent.opacity(0.24) : playingThis ? Theme.accent.opacity(0.09) : isMarked ? Theme.accent.opacity(0.12) : isHovered && canListen && !editing ? Theme.warm100 : .clear,
                     in: .rect(cornerRadius: 8))
         .overlay(alignment: .leading) {
             if playingThis { Rectangle().fill(Theme.accent).frame(width: 3).padding(.vertical, 4) }
         }
-        .padding(.horizontal, marked || playingThis || hovered == seg.start ? -8 : 0)
-        .onHover { inside in
-            if inside { hovered = seg.start } else if hovered == seg.start { hovered = nil }
-        }
+        .padding(.horizontal, isMarked || playingThis || isHovered ? -8 : 0)
+        .onHover { inside in actions.hover(segment.start, inside) }
         .contextMenu {
-            if marked {
-                Button("取消重点标记") { for m in marksIn(seg) { store.removeMark(recording.id, m) } }
+            if isMarked {
+                Button("取消重点标记") { actions.toggleMark(index, true) }
             } else {
-                Button("标为重点") { store.addMark(recording.id, at: seg.start + 0.5) }
+                Button("标为重点") { actions.toggleMark(index, false) }
             }
-            Button("从这里开始播放") { store.play(recording.id, at: seg.start) }
-            Button("拷贝这句") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(useClean ? (seg.clean ?? seg.text) : seg.text, forType: .string)
-            }
+            Button("从这里开始播放") { actions.play(index) }
+            Button("拷贝这句") { actions.copy(index) }
             if canListen {
-                Button("这句再听一遍") { store.playSpan(recording.id, span(index), loop: false) }
-                Button("循环这一句") { loopOn = true; store.playSpan(recording.id, span(index), loop: true) }
+                Button("这句再听一遍") { actions.playSpan(index) }
+                Button("循环这一句") { actions.toggleLoop(index) }
             }
         }
     }
 
-    /// 落在这句话里的重点标记。
-    private func marksIn(_ seg: Segment) -> [TimeInterval] {
-        let next = recording.segments.first { $0.start > seg.start }?.start ?? .infinity
-        let first = recording.segments.first?.start == seg.start
-        return recording.marks.filter { ($0 >= seg.start || first) && $0 < next }
-    }
-
-    private func isMarked(_ seg: Segment) -> Bool { !recording.marks.isEmpty && !marksIn(seg).isEmpty }
-
-    /// 每句前面的小标签：点一下选这句是谁说的。
-    private func speakerMenu(_ seg: Segment) -> some View {
-        Menu {
-            ForEach(Array(recording.speakers.enumerated()), id: \.offset) { n, name in
-                Button(name) { store.setSpeaker(recording.id, start: seg.start, to: n) }
-            }
-            Button("新增说话人") { store.addSpeaker(recording.id, start: seg.start) }
-            if let n = seg.speaker, recording.speakers.indices.contains(n) {
-                Divider()
-                Button("改名…") { newName = recording.speakers[n]; renaming = n }
-                Button("不标记") { store.setSpeaker(recording.id, start: seg.start, to: nil) }
-            }
-        } label: {
-            if let n = seg.speaker, recording.speakers.indices.contains(n) {
-                Text(recording.speakers[n]).font(.caption.weight(.medium))
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .foregroundStyle(palette[n % palette.count])
-                    .background(palette[n % palette.count].opacity(0.14), in: Capsule())
-            } else {
-                Image(systemName: "person.crop.circle.badge.plus").foregroundStyle(.tertiary)
-            }
-        }
-        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        .help("标记这句是谁说的")
-    }
-
-    private func isCurrent(_ seg: Segment) -> Bool {
-        guard store.playingID == recording.id else { return true }
-        let next = recording.segments.first { $0.start > seg.start }?.start ?? .infinity
-        return store.playhead >= seg.start && store.playhead < next
+    private func translationLine(_ text: String, solo: Bool) -> some View {
+        Text(text).textSelection(.enabled).lineSpacing(4)
+            .font(solo ? .body : .system(size: 13))
+            .foregroundStyle(solo ? Theme.warm900 : Theme.warm600)
+            .padding(.leading, solo ? 0 : 10)
+            .overlay(alignment: .leading) { if !solo { Rectangle().fill(Theme.accent.opacity(0.6)).frame(width: 2) } }
     }
 }
 

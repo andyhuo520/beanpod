@@ -88,32 +88,47 @@ public enum LinkTools {
 public enum SubtitleParser {
     public struct Cue: Equatable, Sendable {
         public var start: Double
+        /// 字幕块的结束时间。旧调用方只用 `Cue(start:text:)`，保持缺省值兼容。
+        public var end: Double?
         public var text: String
-        public init(start: Double, text: String) { self.start = start; self.text = text }
+        public init(start: Double, text: String, end: Double? = nil) {
+            self.start = start; self.end = end; self.text = text
+        }
     }
 
     /// 读 WebVTT 或 SRT 字幕。去掉样式标记；平台的滚动字幕会把同一句话重复好几遍，这里合并掉。
     public static func parse(_ text: String) -> [Cue] {
         var cues: [Cue] = []
         var start: Double?
+        var end: Double?
         var lines: [String] = []
         func flush() {
-            defer { start = nil; lines = [] }
+            defer { start = nil; end = nil; lines = [] }
             guard let s = start else { return }
             let joined = clean(lines.joined(separator: " "))
             guard !joined.isEmpty else { return }
             if let last = cues.last {
-                if last.text == joined { return }                                   // 一模一样：重复
-                if joined.hasPrefix(last.text) { cues[cues.count - 1].text = joined; return }   // 滚动字幕：越滚越长
+                if last.text == joined {                                            // 一模一样：重复
+                    if let end { cues[cues.count - 1].end = end }
+                    return
+                }
+                if joined.hasPrefix(last.text) {                                    // 滚动字幕：越滚越长
+                    cues[cues.count - 1].text = joined
+                    cues[cues.count - 1].end = end ?? last.end
+                    return
+                }
                 if last.text.hasSuffix(joined) { return }
             }
-            cues.append(Cue(start: s, text: joined))
+            cues.append(Cue(start: s, text: joined, end: end))
         }
         for raw in text.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if let arrow = line.range(of: "-->") {
                 flush()
                 start = seconds(String(line[..<arrow.lowerBound]))
+                // "00:00:01.000 --> 00:00:03.000 align:start"：只取箭头右边的时间戳
+                let tail = String(line[arrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+                end = seconds(tail.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? tail)
             } else if line.isEmpty {
                 flush()
             } else if start != nil {
@@ -122,6 +137,74 @@ public enum SubtitleParser {
         }
         flush()
         return cues
+    }
+
+    /// 把平台吐出来的 2–3 秒碎字幕按句子合并。滚动字幕已由 `parse` 去重，这里只做断句。
+    ///
+    /// 断句边界：前句以终结标点收尾、块间空档 > `maxGap`、说话人前缀切换（`>>`）、
+    /// 累计跨度 > `maxSpan` 或字数 > `maxChars`（优先在逗号/自然停顿处切）。
+    /// 汉字之间不插空格，前后都是拉丁字母/数字时补一个空格。
+    public static func coalesce(
+        _ cues: [Cue],
+        maxGap: Double = 1.2,
+        targetChars: Int = 80,
+        maxChars: Int = 160,
+        maxSpan: Double = 18.0
+    ) -> [Cue] {
+        guard let first = cues.first else { return [] }
+        var out: [Cue] = []
+        var groupStart = first.start
+        var text = ""
+        var chars = 0
+
+        func isLatin(_ c: Character) -> Bool {
+            c.isASCII && (c.isLetter || c.isNumber)
+        }
+        func endsSentence(_ s: String) -> Bool {
+            guard let last = s.last else { return false }
+            if "。！？!?…".contains(last) { return true }
+            if last == "." {
+                // 常见缩写末尾的句点不算断句；其他英文句号一律成句。
+                let lower = s.lowercased()
+                let abbreviations = ["u.s.", "e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "prof.", "vs.", "etc."]
+                return !abbreviations.contains { lower.hasSuffix($0) }
+            }
+            return false
+        }
+        let breaks = CharacterSet(charactersIn: "，,、；;：:")
+
+        func flush(lastEnd: Double?) {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return }
+            out.append(Cue(start: groupStart, text: trimmed, end: lastEnd))
+        }
+
+        for (i, cue) in cues.enumerated() {
+            let piece = cue.text.trimmingCharacters(in: .whitespaces)
+            guard !piece.isEmpty else { continue }
+            let hasSpeakerSwitch = piece.hasPrefix(">>") && !text.isEmpty
+            let gap = i > 0 ? cue.start - (cues[i - 1].end ?? cues[i - 1].start) : 0
+            let span = cue.start - groupStart
+            let atPause = piece.unicodeScalars.contains(where: { breaks.contains($0) })
+                || text.unicodeScalars.contains(where: { breaks.contains($0) })
+            let tooLong = chars >= maxChars || (span > maxSpan && chars >= targetChars && atPause)
+                || (span > maxSpan * 1.5)
+
+            if i > 0, hasSpeakerSwitch || gap > maxGap || endsSentence(text) || tooLong {
+                flush(lastEnd: cues[i - 1].end ?? cues[i - 1].start)
+                groupStart = cue.start
+                text = ""
+                chars = 0
+            }
+            if !text.isEmpty {
+                if let a = text.last, let b = piece.first,
+                   (isLatin(a) && isLatin(b)) || (a == "." && isLatin(b)) { text += " " }
+            }
+            text += piece
+            chars += piece.count
+        }
+        flush(lastEnd: cues.last?.end ?? cues.last?.start)
+        return out
     }
 
     static func seconds(_ stamp: String) -> Double? {

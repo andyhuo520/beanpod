@@ -1,3 +1,4 @@
+import BeanKit
 import Foundation
 import Observation
 
@@ -58,6 +59,52 @@ final class AppSettings {
         }
     }
 
+    /// 待办提取策略：默认关闭，外部素材永远不抽待办。
+    enum TodoExtractMode: String, CaseIterable, Identifiable {
+        case off, explicitOnly, on
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .off: String(localized: "关闭（默认）")
+            case .explicitOnly: String(localized: "仅明确承诺")
+            case .on: String(localized: "开启")
+            }
+        }
+    }
+
+    /// 外部素材（链接导入）的笔记风格。
+    enum MaterialNoteStyle: String, CaseIterable, Identifiable {
+        case deepStudy, teardown, brief, custom
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .deepStudy: String(localized: "深度知识笔记")
+            case .teardown: String(localized: "内容结构拆解")
+            case .brief: String(localized: "极简速览")
+            case .custom: String(localized: "自定义提示词")
+            }
+        }
+    }
+
+    /// 个人日常录音的笔记风格。
+    enum PersonalNoteStyle: String, CaseIterable, Identifiable {
+        case digitalLife, workMeeting, journal, custom
+        var id: String { rawValue }
+        var name: String {
+            switch self {
+            case .digitalLife: String(localized: "数字人生复盘")
+            case .workMeeting: String(localized: "精简工作纪要")
+            case .journal: String(localized: "个人日记")
+            case .custom: String(localized: "自定义提示词")
+            }
+        }
+    }
+
+    var todoExtractMode: TodoExtractMode { didSet { save("todoExtractMode", todoExtractMode.rawValue) } }
+    var materialNoteStyle: MaterialNoteStyle { didSet { save("materialNoteStyle", materialNoteStyle.rawValue) } }
+    var personalNoteStyle: PersonalNoteStyle { didSet { save("personalNoteStyle", personalNoteStyle.rawValue) } }
+    var customMaterialPrompt: String { didSet { save("customMaterialPrompt", customMaterialPrompt) } }
+    var customPersonalPrompt: String { didSet { save("customPersonalPrompt", customPersonalPrompt) } }
     var analysisMode: AnalysisMode { didSet { save("analysisMode", analysisMode.rawValue) } }
     var appearance: Appearance { didSet { save("appearance", appearance.rawValue) } }
     var profession: Profession { didSet { save("profession", profession.rawValue) } }
@@ -97,6 +144,16 @@ final class AppSettings {
     /// 密钥存在钥匙串里（Keychain.swift），不进 UserDefaults。
     var llmKey: String { didSet { Keychain.set(llmKey, for: "llmKey") } }
 
+    /// 逐句润色策略：默认用零成本本地规则去语气词；按需可改回 AI 逐句润色或关闭。
+    var polishMode: LLMPolishMode { didSet { save("polishMode", polishMode.rawValue) } }
+
+    /// 轻量分析模型（可选）：分块摘要、逐句润色、重起标题、语音输入润色优先走这里；接口或密钥留空时继承主服务。
+    var lightLLMBaseURL: String { didSet { save("lightLLMBaseURL", lightLLMBaseURL) } }
+    var lightLLMModel: String { didSet { save("lightLLMModel", lightLLMModel) } }
+    var lightLLMKey: String { didSet { Keychain.set(lightLLMKey, for: "lightLLMKey") } }
+    /// 自动模式下，轻量任务是否优先走本机内置 Qwen3-4B（免费且不外发）。
+    var lightUseLocalFirst: Bool { didSet { save("lightUseLocalFirst", lightUseLocalFirst) } }
+
     /// 翻译：译成什么语言、默认用哪种风格、自定义风格的提示词、外语素材导入后要不要自动翻译。
     var translateTo: String { didSet { save("translateTo", translateTo) } }
     var translateStyle: TranslateStyle { didSet { save("translateStyle", translateStyle.rawValue) } }
@@ -117,12 +174,34 @@ final class AppSettings {
 
     var llamaServerPath: String { didSet { save("llamaServerPath", llamaServerPath) } }
     var exportFolder: String { didSet { save("exportFolder", exportFolder) } }
+    /// 本机 HTTP MCP 网址入口默认关闭，仅给只认网址的工具按需开启。
+    var httpMCPEnabled: Bool { didSet { save("httpMCPEnabled", httpMCPEnabled) } }
 
     var llmConfigured: Bool { !llmBaseURL.isEmpty && !llmModel.isEmpty }
     var llmIsLocal: Bool { llmBaseURL.contains("127.0.0.1") || llmBaseURL.contains("localhost") }
+    var lightLLMConfigured: Bool { !lightLLMModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var primaryCloudEndpoint: LLMRouteEndpoint? {
+        let endpoint = LLMRouteEndpoint(baseURL: llmBaseURL, model: llmModel, key: llmKey)
+        return endpoint.isConfigured ? endpoint : nil
+    }
+
+    var lightCloudEndpoint: LLMRouteEndpoint? {
+        LLMRouter.effectiveLightEndpoint(
+            primary: primaryCloudEndpoint,
+            lightBaseURL: lightLLMBaseURL,
+            lightModel: lightLLMModel,
+            lightKey: lightLLMKey
+        )
+    }
 
     init() {
         let d = UserDefaults.standard
+        todoExtractMode = TodoExtractMode(rawValue: d.string(forKey: "todoExtractMode") ?? "") ?? .off
+        materialNoteStyle = MaterialNoteStyle(rawValue: d.string(forKey: "materialNoteStyle") ?? "") ?? .deepStudy
+        personalNoteStyle = PersonalNoteStyle(rawValue: d.string(forKey: "personalNoteStyle") ?? "") ?? .digitalLife
+        customMaterialPrompt = d.string(forKey: "customMaterialPrompt") ?? ""
+        customPersonalPrompt = d.string(forKey: "customPersonalPrompt") ?? ""
         analysisMode = AnalysisMode(rawValue: d.string(forKey: "analysisMode") ?? "") ?? .auto
         #if os(macOS)
         appearance = Appearance(rawValue: d.string(forKey: "appearance") ?? "") ?? .dark
@@ -156,6 +235,11 @@ final class AppSettings {
         llmBaseURL = d.string(forKey: "llmBaseURL") ?? ""
         llmModel = d.string(forKey: "llmModel") ?? ""
         llmKey = Keychain.migrate("llmKey")
+        polishMode = LLMPolishMode(rawValue: d.string(forKey: "polishMode") ?? "") ?? .rules
+        lightLLMBaseURL = d.string(forKey: "lightLLMBaseURL") ?? ""
+        lightLLMModel = d.string(forKey: "lightLLMModel") ?? ""
+        lightLLMKey = Keychain.migrate("lightLLMKey")
+        lightUseLocalFirst = d.object(forKey: "lightUseLocalFirst") as? Bool ?? true
         translateTo = d.string(forKey: "translateTo") ?? "简体中文"
         translateStyle = TranslateStyle(rawValue: d.string(forKey: "translateStyle") ?? "") ?? .general
         translatePrompt = d.string(forKey: "translatePrompt") ?? ""
@@ -167,6 +251,7 @@ final class AppSettings {
         asrKey = Keychain.migrate("asrKey")
         llamaServerPath = d.string(forKey: "llamaServerPath") ?? ""
         exportFolder = d.string(forKey: "exportFolder") ?? ""
+        httpMCPEnabled = d.object(forKey: "httpMCPEnabled") as? Bool ?? false
     }
 
     private func save(_ key: String, _ value: Any) { UserDefaults.standard.set(value, forKey: key) }

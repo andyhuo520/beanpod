@@ -19,9 +19,14 @@ extension BeanStore {
         link == .ready && encryptionReady && wifi == nil && recState == .idle && macRec == .off && !wifiCandidates.isEmpty
     }
 
-    /// 值不值得把快传摆到用户面前：切网络有四十秒左右的固定开销，攒够五分钟的录音（蓝牙要一分二十秒以上）才划算。
+    /// 待同步录音的总字节数：>2 MB（约 5 分钟录音）时蓝牙明显吃亏，高亮推荐快传。
+    var pendingWiFiBytes: UInt64 {
+        UInt64(wifiCandidates.reduce(UInt64(0)) { $0 + UInt64($1.size) })
+    }
+
+    /// 值不值得把快传摆到用户面前：切网络有四十秒左右的固定开销，时长或体积够大才划算。
     var wifiSyncWorthOffering: Bool {
-        canWiFiSync && wifiCandidates.reduce(0) { $0 + $1.duration } >= 300
+        canWiFiSync && (wifiCandidates.reduce(0) { $0 + $1.duration } >= 300 || pendingWiFiBytes > 2 * 1024 * 1024)
     }
 
     /// 给确认框用的两句话：一共多少、两种方式各要多久。
@@ -264,7 +269,7 @@ extension BeanStore {
 
             let complete = expected == 0 || Double(data.count) >= Double(expected) * 0.98
             note("\(id)：\(data.count) / \(expected) 字节，\(String(format: "%.1f", Date.now.timeIntervalSince(t0))) 秒，重连 \(reconnects) 次\(complete ? "" : "，不完整")")
-            if complete, storeAudio(id: id, data: data, sliceMarks: marks, processNow: false) { stored.append(id) }
+            if complete, await storeAudioAsync(id: id, data: data, sliceMarks: marks, processNow: false) { stored.append(id) }
             pull = nil
             // 官方客户端在两条之间停 0.6 秒
             try? await Task.sleep(for: .milliseconds(600))
